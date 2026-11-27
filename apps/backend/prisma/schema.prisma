@@ -1,0 +1,518 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoleCode {
+  ADMINISTRATOR
+  DOCTOR
+  NURSE
+  RECEPTIONIST
+  LABORATORY_STAFF
+  PHARMACIST
+  ACCOUNTANT
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  LOCKED
+}
+
+enum Gender {
+  MALE
+  FEMALE
+  OTHER
+  UNKNOWN
+}
+
+enum PatientStatus {
+  ACTIVE
+  INACTIVE
+  DECEASED
+}
+
+enum AppointmentStatus {
+  SCHEDULED
+  CHECKED_IN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum AdmissionStatus {
+  ADMITTED
+  DISCHARGED
+  TRANSFERRED
+}
+
+enum EmployeeStatus {
+  ACTIVE
+  INACTIVE
+  ON_LEAVE
+}
+
+enum LabOrderStatus {
+  REQUESTED
+  SAMPLE_COLLECTED
+  PROCESSING
+  COMPLETED
+  CANCELLED
+}
+
+enum PrescriptionStatus {
+  ISSUED
+  PARTIALLY_DISPENSED
+  DISPENSED
+  CANCELLED
+}
+
+enum InvoiceStatus {
+  DRAFT
+  ISSUED
+  PARTIALLY_PAID
+  PAID
+  VOID
+}
+
+enum PaymentMethod {
+  CASH
+  CARD
+  BANK_TRANSFER
+  OTHER
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  HALF_DAY
+}
+
+model User {
+  id              String     @id @default(uuid()) @db.Uuid
+  username        String     @unique
+  email           String     @unique
+  passwordHash    String
+  status          UserStatus @default(ACTIVE)
+  lastLoginAt     DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  roles                 UserRole[]
+  employee              Employee?
+  refreshTokens         RefreshToken[]
+  auditLogs             AuditLog[]
+  createdAppointments   Appointment[] @relation("AppointmentCreator")
+  uploadedDocuments     PatientDocument[] @relation("DocumentUploader")
+  enteredLabResults     LabOrderItem[] @relation("LabResultEntry")
+  receivedPayments      Payment[] @relation("PaymentReceiver")
+  reviewedLeaveRequests LeaveRequest[] @relation("LeaveReviewer")
+}
+
+model Role {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        RoleCode @unique
+  name        String
+  description String?
+  createdAt   DateTime @default(now())
+
+  users       UserRole[]
+  permissions RolePermission[]
+}
+
+model UserRole {
+  userId String @db.Uuid
+  roleId String @db.Uuid
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([userId, roleId])
+}
+
+model RolePermission {
+  id         String @id @default(uuid()) @db.Uuid
+  roleId     String @db.Uuid
+  permission String
+
+  role Role @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permission])
+}
+
+model Department {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique
+  name        String   @unique
+  description String?
+  createdAt   DateTime @default(now())
+
+  employees    Employee[]
+  doctors      Doctor[]
+  appointments Appointment[]
+  admissions   Admission[]
+}
+
+model Employee {
+  id           String         @id @default(uuid()) @db.Uuid
+  employeeNo   String         @unique
+  firstName    String
+  lastName     String
+  email        String?        @unique
+  phone        String?
+  jobTitle     String
+  status       EmployeeStatus @default(ACTIVE)
+  hiredAt      DateTime?
+  departmentId String?        @db.Uuid
+  userId       String?        @unique @db.Uuid
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  department Department? @relation(fields: [departmentId], references: [id])
+  user       User?       @relation(fields: [userId], references: [id])
+  doctor     Doctor?
+  attendance EmployeeAttendance[]
+  leaveRequests LeaveRequest[]
+}
+
+model Doctor {
+  id               String   @id @default(uuid()) @db.Uuid
+  employeeId       String   @unique @db.Uuid
+  departmentId     String?  @db.Uuid
+  licenseNumber    String   @unique
+  specialization   String?
+  consultationFee  Decimal  @default(0) @db.Decimal(12, 2)
+  createdAt        DateTime @default(now())
+
+  employee      Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department    Department?  @relation(fields: [departmentId], references: [id])
+  appointments  Appointment[]
+  admissions    Admission[]
+  medicalRecords MedicalRecord[]
+  prescriptions Prescription[]
+  labOrders     LabOrder[]
+}
+
+model Patient {
+  id              String        @id @default(uuid()) @db.Uuid
+  patientNo       String        @unique
+  firstName       String
+  lastName        String
+  dateOfBirth     DateTime?
+  gender          Gender        @default(UNKNOWN)
+  bloodGroup      String?
+  phone           String?
+  email           String?
+  address         String?
+  emergencyName   String?
+  emergencyPhone  String?
+  status          PatientStatus @default(ACTIVE)
+  registeredAt    DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  appointments   Appointment[]
+  admissions     Admission[]
+  medicalRecords MedicalRecord[]
+  documents      PatientDocument[]
+  labOrders      LabOrder[]
+  prescriptions  Prescription[]
+  invoices       Invoice[]
+}
+
+model Appointment {
+  id           String            @id @default(uuid()) @db.Uuid
+  patientId    String            @db.Uuid
+  doctorId     String            @db.Uuid
+  departmentId String            @db.Uuid
+  createdById  String            @db.Uuid
+  scheduledAt  DateTime
+  reason       String?
+  status       AppointmentStatus @default(SCHEDULED)
+  notes        String?
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  patient    Patient    @relation(fields: [patientId], references: [id])
+  doctor     Doctor     @relation(fields: [doctorId], references: [id])
+  department Department @relation(fields: [departmentId], references: [id])
+  createdBy  User       @relation("AppointmentCreator", fields: [createdById], references: [id])
+  medicalRecord MedicalRecord?
+
+  @@index([scheduledAt, status])
+  @@index([patientId])
+  @@index([doctorId, scheduledAt])
+}
+
+model Admission {
+  id                String          @id @default(uuid()) @db.Uuid
+  admissionNo       String          @unique
+  patientId         String          @db.Uuid
+  departmentId      String          @db.Uuid
+  attendingDoctorId String?         @db.Uuid
+  reason            String
+  bedNumber         String?
+  status            AdmissionStatus @default(ADMITTED)
+  admittedAt        DateTime        @default(now())
+  dischargedAt      DateTime?
+  createdAt         DateTime        @default(now())
+
+  patient          Patient    @relation(fields: [patientId], references: [id])
+  department       Department @relation(fields: [departmentId], references: [id])
+  attendingDoctor  Doctor?    @relation(fields: [attendingDoctorId], references: [id])
+  medicalRecords   MedicalRecord[]
+  invoices         Invoice[]
+}
+
+model MedicalRecord {
+  id             String   @id @default(uuid()) @db.Uuid
+  patientId      String   @db.Uuid
+  doctorId       String   @db.Uuid
+  appointmentId  String?  @unique @db.Uuid
+  admissionId    String?  @db.Uuid
+  diagnosis      String
+  treatmentPlan  String?
+  notes          String?
+  recordedAt     DateTime @default(now())
+
+  patient      Patient      @relation(fields: [patientId], references: [id])
+  doctor       Doctor       @relation(fields: [doctorId], references: [id])
+  appointment  Appointment? @relation(fields: [appointmentId], references: [id])
+  admission    Admission?   @relation(fields: [admissionId], references: [id])
+  prescriptions Prescription[]
+  labOrders    LabOrder[]
+
+  @@index([patientId, recordedAt])
+}
+
+model PatientDocument {
+  id           String   @id @default(uuid()) @db.Uuid
+  patientId    String   @db.Uuid
+  uploadedById String   @db.Uuid
+  fileName     String
+  storageKey   String
+  mimeType     String
+  fileSize     Int
+  uploadedAt   DateTime @default(now())
+
+  patient    Patient @relation(fields: [patientId], references: [id])
+  uploadedBy User    @relation("DocumentUploader", fields: [uploadedById], references: [id])
+}
+
+model LabTest {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique
+  name        String
+  description String?
+  price       Decimal  @default(0) @db.Decimal(12, 2)
+  unit        String?
+  isActive    Boolean  @default(true)
+
+  orderItems LabOrderItem[]
+}
+
+model LabOrder {
+  id                 String         @id @default(uuid()) @db.Uuid
+  patientId          String         @db.Uuid
+  requestedByDoctorId String        @db.Uuid
+  medicalRecordId    String?        @db.Uuid
+  status             LabOrderStatus @default(REQUESTED)
+  requestedAt        DateTime       @default(now())
+
+  patient         Patient       @relation(fields: [patientId], references: [id])
+  requestedBy     Doctor        @relation(fields: [requestedByDoctorId], references: [id])
+  medicalRecord   MedicalRecord? @relation(fields: [medicalRecordId], references: [id])
+  items           LabOrderItem[]
+}
+
+model LabOrderItem {
+  id               String         @id @default(uuid()) @db.Uuid
+  labOrderId       String         @db.Uuid
+  labTestId        String         @db.Uuid
+  status           LabOrderStatus @default(REQUESTED)
+  sampleCollectedAt DateTime?
+  resultValue      String?
+  resultUnit       String?
+  referenceRange   String?
+  resultNotes      String?
+  resultEnteredById String?       @db.Uuid
+  resultEnteredAt  DateTime?
+
+  labOrder      LabOrder @relation(fields: [labOrderId], references: [id], onDelete: Cascade)
+  labTest       LabTest  @relation(fields: [labTestId], references: [id])
+  resultEnteredBy User?  @relation("LabResultEntry", fields: [resultEnteredById], references: [id])
+}
+
+model Medicine {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique
+  name        String
+  genericName String?
+  unit        String
+  reorderLevel Int     @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  batches          MedicineBatch[]
+  prescriptionItems PrescriptionItem[]
+}
+
+model MedicineBatch {
+  id               String   @id @default(uuid()) @db.Uuid
+  medicineId       String   @db.Uuid
+  batchNumber      String
+  expiryDate       DateTime
+  quantityReceived Int
+  quantityAvailable Int
+  purchasePrice    Decimal  @db.Decimal(12, 2)
+  sellingPrice     Decimal  @db.Decimal(12, 2)
+  receivedAt       DateTime @default(now())
+
+  medicine Medicine @relation(fields: [medicineId], references: [id])
+
+  @@unique([medicineId, batchNumber])
+  @@index([expiryDate])
+}
+
+model Prescription {
+  id              String             @id @default(uuid()) @db.Uuid
+  patientId       String             @db.Uuid
+  doctorId        String             @db.Uuid
+  medicalRecordId String?            @db.Uuid
+  status          PrescriptionStatus @default(ISSUED)
+  issuedAt        DateTime           @default(now())
+
+  patient       Patient       @relation(fields: [patientId], references: [id])
+  doctor        Doctor        @relation(fields: [doctorId], references: [id])
+  medicalRecord MedicalRecord? @relation(fields: [medicalRecordId], references: [id])
+  items         PrescriptionItem[]
+}
+
+model PrescriptionItem {
+  id                 String   @id @default(uuid()) @db.Uuid
+  prescriptionId     String   @db.Uuid
+  medicineId         String   @db.Uuid
+  dosage             String
+  frequency          String
+  duration           String?
+  quantity           Int
+  dispensedQuantity  Int      @default(0)
+  instructions       String?
+
+  prescription Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
+  medicine     Medicine     @relation(fields: [medicineId], references: [id])
+}
+
+model Invoice {
+  id          String        @id @default(uuid()) @db.Uuid
+  invoiceNo   String        @unique
+  patientId   String        @db.Uuid
+  admissionId String?       @db.Uuid
+  status      InvoiceStatus @default(DRAFT)
+  subtotal    Decimal       @default(0) @db.Decimal(12, 2)
+  discount    Decimal       @default(0) @db.Decimal(12, 2)
+  tax         Decimal       @default(0) @db.Decimal(12, 2)
+  total       Decimal       @default(0) @db.Decimal(12, 2)
+  issuedAt    DateTime?
+  dueAt       DateTime?
+  createdAt   DateTime      @default(now())
+
+  patient   Patient    @relation(fields: [patientId], references: [id])
+  admission Admission? @relation(fields: [admissionId], references: [id])
+  items     InvoiceItem[]
+  payments  Payment[]
+}
+
+model InvoiceItem {
+  id          String  @id @default(uuid()) @db.Uuid
+  invoiceId   String  @db.Uuid
+  description String
+  category    String
+  quantity    Int     @default(1)
+  unitPrice   Decimal @db.Decimal(12, 2)
+  amount      Decimal @db.Decimal(12, 2)
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+}
+
+model Payment {
+  id           String        @id @default(uuid()) @db.Uuid
+  invoiceId    String        @db.Uuid
+  receivedById String        @db.Uuid
+  receiptNo    String        @unique
+  amount       Decimal       @db.Decimal(12, 2)
+  method       PaymentMethod
+  reference    String?
+  paidAt       DateTime      @default(now())
+
+  invoice    Invoice @relation(fields: [invoiceId], references: [id])
+  receivedBy User    @relation("PaymentReceiver", fields: [receivedById], references: [id])
+}
+
+model EmployeeAttendance {
+  id         String           @id @default(uuid()) @db.Uuid
+  employeeId String           @db.Uuid
+  date       DateTime
+  checkIn    DateTime?
+  checkOut   DateTime?
+  status     AttendanceStatus @default(PRESENT)
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, date])
+}
+
+model LeaveRequest {
+  id           String      @id @default(uuid()) @db.Uuid
+  employeeId   String      @db.Uuid
+  reviewedById String?     @db.Uuid
+  leaveType    String
+  startDate    DateTime
+  endDate      DateTime
+  reason       String?
+  status       LeaveStatus @default(PENDING)
+  createdAt    DateTime    @default(now())
+
+  employee   Employee @relation(fields: [employeeId], references: [id])
+  reviewedBy User?    @relation("LeaveReviewer", fields: [reviewedById], references: [id])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String?  @db.Uuid
+  action     String
+  entityType String
+  entityId   String?
+  ipAddress  String?
+  metadata   Json?
+  createdAt  DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
+
+model RefreshToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  tokenHash String   @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
