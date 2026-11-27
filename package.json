@@ -1,0 +1,33 @@
+{
+    "name": "h-bee-hms",
+    "version": "1.0.0",
+    "description": "",
+    "main": "index.js",
+    "scripts": {
+        "test": "echo \"Error: no test specified\" && exit 1",
+        "build": "npm run build --workspace @hbee/frontend && npm run build --workspace @hbee/backend",
+        "typecheck": "npm run typecheck --workspace @hbee/backend",
+        "dev": "concurrently -n FRONTEND,BACKEND \"npm run dev --workspace=apps/frontend\" \"npm run dev --workspace=apps/backend\""
+    },
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/VeeQubit/H-Bee.git"
+    },
+    "keywords": [],
+    "author": "",
+    "license": "ISC",
+    "type": "commonjs",
+    "bugs": {
+        "url": "https://github.com/VeeQubit/H-Bee/issues"
+    },
+    "homepage": "https://github.com/VeeQubit/H-Bee#readme",
+    "private": "true",
+    "workspaces": [
+        "apps/frontend",
+        "apps/backend",
+        "packages/shared"
+    ],
+    "devDependencies": {
+        "concurrently": "^10.0.7"
+    }
+}
