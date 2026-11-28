@@ -1,33 +1,1337 @@
-﻿import express from "express";
+import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import rateLimit from "express-rate-limit";
+import bcrypt from "bcryptjs";
+import jwt, { type JwtPayload } from "jsonwebtoken";
+import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
+import { PrismaClient, RoleCode, UserStatus } from "@prisma/client";
+import { z } from "zod";
 import dotenv from "dotenv";
 
 dotenv.config();
 
+const requiredEnv = [
+  "DATABASE_URL",
+  "JWT_ACCESS_SECRET",
+  "JWT_REFRESH_SECRET",
+  "ADMIN_BOOTSTRAP_KEY",
+];
+
+for (const key of requiredEnv) {
+  if (!process.env[key] || process.env[key]!.length < 32) {
+    throw new Error(`Missing or invalid environment variable: ${key}`);
+  }
+}
+
+const prisma = new PrismaClient();
 const app = express();
+
 const PORT = Number(process.env.PORT) || 5000;
+const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET!;
+const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET!;
+const BOOTSTRAP_KEY = process.env.ADMIN_BOOTSTRAP_KEY!;
+const REFRESH_DAYS = Math.max(1, Number(process.env.REFRESH_TOKEN_DAYS) || 7);
+const COOKIE_NAME = "hbee_refresh";
+const isProduction = process.env.NODE_ENV === "production";
+
+type AuthContext = {
+  userId: string;
+  username: string;
+  roles: string[];
+  permissions: string[];
+};
+
+type AuthRequest = Request & { auth?: AuthContext };
+
+const accountSchema = z.object({
+  username: z.string().trim().min(3).max(40),
+  email: z.string().trim().email().max(150),
+  password: z.string().min(12).max(128),
+});
+
+const loginSchema = z.object({
+  username: z.string().trim().min(1).max(40),
+  password: z.string().min(1).max(128),
+});
+
+const staffSchema = accountSchema.extend({
+  roleCode: z.string().min(1),
+});
+
+const hashToken = (token: string) =>
+  createHash("sha256").update(token).digest("hex");
+
+function setRefreshCookie(res: Response, token: string) {
+  res.cookie(COOKIE_NAME, token, {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: "strict",
+    path: "/api/auth",
+    maxAge: REFRESH_DAYS * 24 * 60 * 60 * 1000,
+  });
+}
+
+function clearRefreshCookie(res: Response) {
+  res.clearCookie(COOKIE_NAME, {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: "strict",
+    path: "/api/auth",
+  });
+}
+
+function createAccessToken(userId: string) {
+  return jwt.sign({ sub: userId }, ACCESS_SECRET, {
+    expiresIn: "15m",
+    issuer: "hbee-hms",
+    audience: "hbee-staff",
+  });
+}
+
+async function audit(
+  action: string,
+  req: Request,
+  userId?: string,
+  entityId?: string,
+) {
+  await prisma.auditLog.create({
+    data: {
+      action,
+      entityType: "USER",
+      entityId,
+      userId,
+      ipAddress: req.ip,
+    },
+  });
+}
+
+async function issueSession(userId: string) {
+  const rawRefreshToken = randomBytes(48).toString("base64url");
+  const expiresAt = new Date(Date.now() + REFRESH_DAYS * 86400000);
+
+  await prisma.refreshToken.create({
+    data: {
+      userId,
+      tokenHash: hashToken(rawRefreshToken),
+      expiresAt,
+    },
+  });
+
+  return {
+    accessToken: createAccessToken(userId),
+    refreshToken: rawRefreshToken,
+  };
+}
+
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many authentication attempts. Try again later.",
+  },
+});
+
+const bootstrapLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+});
+
+async function authenticate(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  try {
+    const header = req.headers.authorization;
+
+    if (!header?.startsWith("Bearer ")) {
+      res.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const token = header.slice(7);
+    const payload = jwt.verify(token, ACCESS_SECRET, {
+      issuer: "hbee-hms",
+      audience: "hbee-staff",
+    }) as JwtPayload;
+
+    if (!payload.sub) {
+      res.status(401).json({ success: false, message: "Invalid session." });
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: {
+        id: true,
+        username: true,
+        status: true,
+        roles: {
+          select: {
+            role: {
+              select: {
+                code: true,
+                permissions: {
+                  select: { permission: true },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      res.status(401).json({ success: false, message: "Account unavailable." });
+      return;
+    }
+
+    const roles = user.roles.map((item) => item.role.code);
+    const permissions = [
+      ...new Set(
+        user.roles.flatMap((item) =>
+          item.role.permissions.map((permission) => permission.permission),
+        ),
+      ),
+    ];
+
+    (req as AuthRequest).auth = {
+      userId: user.id,
+      username: user.username,
+      roles,
+      permissions,
+    };
+
+    next();
+  } catch {
+    res.status(401).json({ success: false, message: "Invalid or expired session." });
+  }
+}
+
+function requirePermission(permission: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const auth = (req as AuthRequest).auth;
+
+    if (!auth?.permissions.includes(permission)) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
 
 app.use(helmet());
-app.use(
-  cors({
-    origin: process.env.FRONTEND_URL || "http://localhost:5173",
-    credentials: true,
-  }),
-);
+app.use(cors({
+  origin: process.env.FRONTEND_URL || "http://localhost:5173",
+  credentials: true,
+}));
 app.use(express.json({ limit: "1mb" }));
+app.use(cookieParser());
 
 app.get("/api/health", (_req, res) => {
-  res.status(200).json({
+  res.json({
     success: true,
     message: "H-Bee HMS API is running",
+    data: { timestamp: new Date().toISOString() },
+  });
+});
+
+// One-time initial administrator creation.
+// Disabled automatically after the first administrator exists.
+app.post("/api/auth/bootstrap", bootstrapLimiter, async (req, res) => {
+  try {
+    const suppliedKey = req.headers["x-bootstrap-key"];
+    const key = typeof suppliedKey === "string" ? suppliedKey : "";
+
+    const suppliedBuffer = Buffer.from(key);
+    const expectedBuffer = Buffer.from(BOOTSTRAP_KEY);
+
+    if (
+      suppliedBuffer.length !== expectedBuffer.length ||
+      !timingSafeEqual(suppliedBuffer, expectedBuffer)
+    ) {
+      res.status(403).json({ success: false, message: "Invalid bootstrap authorization." });
+      return;
+    }
+
+    const existingAdmin = await prisma.userRole.findFirst({
+      where: { role: { code: RoleCode.ADMINISTRATOR } },
+    });
+
+    if (existingAdmin) {
+      res.status(409).json({
+        success: false,
+        message: "Initial administrator has already been created.",
+      });
+      return;
+    }
+
+    const parsed = accountSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid account details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+
+    const user = await prisma.user.create({
+      data: {
+        username: parsed.data.username,
+        email: parsed.data.email,
+        passwordHash,
+        roles: {
+          create: {
+            role: {
+              connect: { code: RoleCode.ADMINISTRATOR },
+            },
+          },
+        },
+      },
+      select: { id: true, username: true, email: true },
+    });
+
+    await audit("ADMIN_BOOTSTRAP_CREATED", req, user.id, user.id);
+
+    res.status(201).json({
+      success: true,
+      message: "Initial administrator created. You can now log in.",
+      data: user,
+    });
+  } catch (error) {
+    console.error("Administrator bootstrap failed:", error);
+    res.status(500).json({ success: false, message: "Administrator creation failed." });
+  }
+});
+
+// Staff login
+app.post("/api/auth/login", loginLimiter, async (req, res) => {
+  try {
+    const parsed = loginSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Invalid login details." });
+      return;
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { username: parsed.data.username },
+      include: {
+        roles: {
+          include: {
+            role: { include: { permissions: true } },
+          },
+        },
+      },
+    });
+
+    if (
+      !user ||
+      user.status !== UserStatus.ACTIVE ||
+      !(await bcrypt.compare(parsed.data.password, user.passwordHash))
+    ) {
+      await audit("AUTH_LOGIN_FAILED", req, user?.id);
+      res.status(401).json({
+        success: false,
+        message: "Invalid username or password.",
+      });
+      return;
+    }
+
+    const session = await issueSession(user.id);
+
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
+
+    await audit("AUTH_LOGIN_SUCCESS", req, user.id);
+
+    setRefreshCookie(res, session.refreshToken);
+
+    res.json({
+      success: true,
+      message: "Login successful.",
+      data: {
+        accessToken: session.accessToken,
+        user: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          roles: user.roles.map((item) => item.role.code),
+          permissions: [
+            ...new Set(
+              user.roles.flatMap((item) =>
+                item.role.permissions.map((permission) => permission.permission),
+              ),
+            ),
+          ],
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Login failed:", error);
+    res.status(500).json({ success: false, message: "Unable to complete login." });
+  }
+});
+
+// Refresh-token rotation
+app.post("/api/auth/refresh", loginLimiter, async (req, res) => {
+  try {
+    const rawToken = req.cookies?.[COOKIE_NAME];
+
+    if (!rawToken || typeof rawToken !== "string") {
+      clearRefreshCookie(res);
+      res.status(401).json({ success: false, message: "Session expired." });
+      return;
+    }
+
+    const tokenHash = hashToken(rawToken);
+    const stored = await prisma.refreshToken.findUnique({
+      where: { tokenHash },
+      include: { user: true },
+    });
+
+    if (
+      !stored ||
+      stored.revokedAt ||
+      stored.expiresAt <= new Date() ||
+      stored.user.status !== UserStatus.ACTIVE
+    ) {
+      clearRefreshCookie(res);
+      res.status(401).json({ success: false, message: "Session expired." });
+      return;
+    }
+
+    const newRawToken = randomBytes(48).toString("base64url");
+    const newExpiresAt = new Date(Date.now() + REFRESH_DAYS * 86400000);
+
+    const rotated = await prisma.$transaction(async (tx) => {
+      const result = await tx.refreshToken.updateMany({
+        where: {
+          id: stored.id,
+          revokedAt: null,
+          expiresAt: { gt: new Date() },
+        },
+        data: { revokedAt: new Date() },
+      });
+
+      if (result.count !== 1) return false;
+
+      await tx.refreshToken.create({
+        data: {
+          userId: stored.userId,
+          tokenHash: hashToken(newRawToken),
+          expiresAt: newExpiresAt,
+        },
+      });
+
+      return true;
+    });
+
+    if (!rotated) {
+      clearRefreshCookie(res);
+      res.status(401).json({ success: false, message: "Session is no longer valid." });
+      return;
+    }
+
+    setRefreshCookie(res, newRawToken);
+
+    res.json({
+      success: true,
+      data: { accessToken: createAccessToken(stored.userId) },
+    });
+  } catch (error) {
+    console.error("Refresh failed:", error);
+    res.status(500).json({ success: false, message: "Unable to refresh session." });
+  }
+});
+
+// Logout and revoke the current refresh session
+app.post("/api/auth/logout", async (req, res) => {
+  try {
+    const rawToken = req.cookies?.[COOKIE_NAME];
+
+    if (typeof rawToken === "string") {
+      const stored = await prisma.refreshToken.findUnique({
+        where: { tokenHash: hashToken(rawToken) },
+      });
+
+      if (stored && !stored.revokedAt) {
+        await prisma.refreshToken.update({
+          where: { id: stored.id },
+          data: { revokedAt: new Date() },
+        });
+
+        await audit("AUTH_LOGOUT", req, stored.userId);
+      }
+    }
+
+    clearRefreshCookie(res);
+    res.json({ success: true, message: "Logged out successfully." });
+  } catch (error) {
+    console.error("Logout failed:", error);
+    clearRefreshCookie(res);
+    res.status(500).json({ success: false, message: "Unable to complete logout." });
+  }
+});
+
+// Current authenticated staff member
+app.get("/api/auth/me", authenticate, async (req, res) => {
+  const auth = (req as AuthRequest).auth!;
+
+  res.json({
+    success: true,
     data: {
-      environment: process.env.NODE_ENV || "development",
-      timestamp: new Date().toISOString(),
+      id: auth.userId,
+      username: auth.username,
+      roles: auth.roles,
+      permissions: auth.permissions,
     },
   });
 });
 
-app.listen(PORT, () => {
+// Administrator creates staff accounts
+app.post(
+  "/api/auth/staff",
+  authenticate,
+  requirePermission("users.manage"),
+  async (req, res) => {
+    try {
+      const parsed = staffSchema.safeParse(req.body);
+
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid staff account details.",
+          errors: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const roleCode = parsed.data.roleCode as RoleCode;
+      const role = await prisma.role.findUnique({ where: { code: roleCode } });
+
+      if (!role) {
+        res.status(400).json({ success: false, message: "Unknown staff role." });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+
+      const user = await prisma.user.create({
+        data: {
+          username: parsed.data.username,
+          email: parsed.data.email,
+          passwordHash,
+          roles: { create: { role: { connect: { id: role.id } } } },
+        },
+        select: { id: true, username: true, email: true },
+      });
+
+      await audit(
+        "STAFF_ACCOUNT_CREATED",
+        req,
+        (req as AuthRequest).auth!.userId,
+        user.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Staff account created.",
+        data: { ...user, role: role.code },
+      });
+    } catch (error) {
+      console.error("Staff creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create staff account. Check for duplicate username or email.",
+      });
+    }
+  },
+);
+
+
+
+// Patient management â€” staff-only patient records.
+const patientCreateSchema = z.object({
+  firstName: z.string().trim().min(1).max(80),
+  lastName: z.string().trim().min(1).max(80),
+  dateOfBirth: z.string().optional().nullable(),
+  gender: z.enum(["MALE", "FEMALE", "OTHER", "UNKNOWN"]).default("UNKNOWN"),
+  bloodGroup: z.enum(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]).optional().nullable(),
+  phone: z.string().trim().max(30).optional().nullable(),
+  email: z.string().trim().email().max(150).optional().or(z.literal("")).nullable(),
+  address: z.string().trim().max(500).optional().nullable(),
+  emergencyName: z.string().trim().max(160).optional().nullable(),
+  emergencyPhone: z.string().trim().max(30).optional().nullable(),
+  status: z.enum(["ACTIVE", "INACTIVE", "DECEASED"]).default("ACTIVE"),
+}).superRefine((value, ctx) => {
+  if (value.dateOfBirth) {
+    const date = new Date(value.dateOfBirth);
+    if (Number.isNaN(date.getTime()) || date > new Date()) {
+      ctx.addIssue({ code: "custom", path: ["dateOfBirth"], message: "Date of birth must be a valid date in the past." });
+    }
+  }
+});
+
+const patientUpdateSchema = z.object({
+  firstName: z.string().trim().min(1).max(80).optional(),
+  lastName: z.string().trim().min(1).max(80).optional(),
+  dateOfBirth: z.string().optional().nullable(),
+  gender: z.enum(["MALE", "FEMALE", "OTHER", "UNKNOWN"]).optional(),
+  bloodGroup: z.enum(["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]).optional().nullable(),
+  phone: z.string().trim().max(30).optional().nullable(),
+  email: z.string().trim().email().max(150).optional().or(z.literal("")).nullable(),
+  address: z.string().trim().max(500).optional().nullable(),
+  emergencyName: z.string().trim().max(160).optional().nullable(),
+  emergencyPhone: z.string().trim().max(30).optional().nullable(),
+  status: z.enum(["ACTIVE", "INACTIVE", "DECEASED"]).optional(),
+}).superRefine((value, ctx) => {
+  if (value.dateOfBirth) {
+    const date = new Date(value.dateOfBirth);
+    if (Number.isNaN(date.getTime()) || date > new Date()) {
+      ctx.addIssue({ code: "custom", path: ["dateOfBirth"], message: "Date of birth must be a valid date in the past." });
+    }
+  }
+});
+
+function patientNumber() {
+  const date = new Date().toISOString().slice(0, 10).replaceAll("-", "");
+  return `HB-${date}-${randomBytes(3).toString("hex").toUpperCase()}`;
+}
+
+async function patientAudit(action: string, req: Request, patientId: string) {
+  const auth = (req as AuthRequest).auth;
+  await prisma.auditLog.create({
+    data: {
+      action,
+      entityType: "PATIENT",
+      entityId: patientId,
+      userId: auth?.userId,
+      ipAddress: req.ip,
+    },
+  });
+}
+
+app.get(
+  "/api/patients",
+  authenticate,
+  requirePermission("patients.read"),
+  async (req, res) => {
+    try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 20));
+      const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+      const status = typeof req.query.status === "string" ? req.query.status : "ALL";
+      const where = {
+        ...(status !== "ALL" && ["ACTIVE", "INACTIVE", "DECEASED"].includes(status)
+          ? { status: status as "ACTIVE" | "INACTIVE" | "DECEASED" }
+          : {}),
+        ...(search ? {
+          OR: [
+            { patientNo: { contains: search, mode: "insensitive" as const } },
+            { firstName: { contains: search, mode: "insensitive" as const } },
+            { lastName: { contains: search, mode: "insensitive" as const } },
+            { phone: { contains: search, mode: "insensitive" as const } },
+            { email: { contains: search, mode: "insensitive" as const } },
+          ],
+        } : {}),
+      };
+      const [patients, total] = await prisma.$transaction([
+        prisma.patient.findMany({
+          where,
+          orderBy: [{ registeredAt: "desc" }],
+          skip: (page - 1) * pageSize,
+          take: pageSize,
+          select: {
+            id: true, patientNo: true, firstName: true, lastName: true,
+            dateOfBirth: true, gender: true, bloodGroup: true, phone: true,
+            email: true, address: true, emergencyName: true, emergencyPhone: true,
+            status: true, registeredAt: true, updatedAt: true,
+            _count: { select: { appointments: true, admissions: true, medicalRecords: true } },
+          },
+        }),
+        prisma.patient.count({ where }),
+      ]);
+      res.json({ success: true, data: { patients, pagination: { page, pageSize, total, totalPages: Math.ceil(total / pageSize) } } });
+    } catch (error) {
+      console.error("Patient listing failed:", error);
+      res.status(500).json({ success: false, message: "Unable to retrieve patient records." });
+    }
+  },
+);
+
+app.get(
+  "/api/patients/:id",
+  authenticate,
+  requirePermission("patients.read"),
+  async (req, res) => {
+    try {
+      const patientId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+      if (typeof patientId !== "string" || patientId.length === 0) {
+        res.status(400).json({ success: false, message: "Invalid patient identifier." });
+        return;
+      }
+      const patient = await prisma.patient.findUnique({
+        where: { id: patientId },
+        include: {
+          _count: { select: { appointments: true, admissions: true, medicalRecords: true, documents: true } },
+        },
+      });
+      if (!patient) {
+        res.status(404).json({ success: false, message: "Patient record not found." });
+        return;
+      }
+      await patientAudit("PATIENT_VIEWED", req, patient.id);
+      res.json({ success: true, data: patient });
+    } catch (error) {
+      console.error("Patient retrieval failed:", error);
+      res.status(500).json({ success: false, message: "Unable to retrieve patient record." });
+    }
+  },
+);
+
+app.post(
+  "/api/patients",
+  authenticate,
+  requirePermission("patients.create"),
+  async (req, res) => {
+    const parsed = patientCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, message: "Please check the patient details.", errors: parsed.error.flatten() });
+      return;
+    }
+    try {
+      const data = parsed.data;
+      const patient = await prisma.patient.create({
+        data: {
+          patientNo: patientNumber(),
+          firstName: data.firstName,
+          lastName: data.lastName,
+          dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : null,
+          gender: data.gender,
+          bloodGroup: data.bloodGroup || null,
+          phone: data.phone || null,
+          email: data.email || null,
+          address: data.address || null,
+          emergencyName: data.emergencyName || null,
+          emergencyPhone: data.emergencyPhone || null,
+          status: data.status,
+        },
+      });
+      await patientAudit("PATIENT_REGISTERED", req, patient.id);
+      res.status(201).json({ success: true, message: "Patient registered successfully.", data: patient });
+    } catch (error) {
+      console.error("Patient registration failed:", error);
+      res.status(500).json({ success: false, message: "Unable to register patient." });
+    }
+  },
+);
+
+app.patch(
+  "/api/patients/:id",
+  authenticate,
+  requirePermission("patients.update"),
+  async (req, res) => {
+    const parsed = patientUpdateSchema.safeParse(req.body);
+    if (!parsed.success || Object.keys(parsed.success ? parsed.data : {}).length === 0) {
+      res.status(400).json({ success: false, message: "Provide valid patient details to update.", errors: parsed.success ? undefined : parsed.error.flatten() });
+      return;
+    }
+    try {
+      const patientId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+      if (typeof patientId !== "string" || patientId.length === 0) {
+        res.status(400).json({ success: false, message: "Invalid patient identifier." });
+        return;
+      }
+
+      const existing = await prisma.patient.findUnique({ where: { id: patientId }, select: { id: true } });
+      if (!existing) {
+        res.status(404).json({ success: false, message: "Patient record not found." });
+        return;
+      }
+      const data = parsed.data;
+      const patient = await prisma.patient.update({
+        where: { id: patientId },
+        data: {
+          ...(data.firstName !== undefined ? { firstName: data.firstName } : {}),
+          ...(data.lastName !== undefined ? { lastName: data.lastName } : {}),
+          ...(data.dateOfBirth !== undefined ? { dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : null } : {}),
+          ...(data.gender !== undefined ? { gender: data.gender } : {}),
+          ...(data.bloodGroup !== undefined ? { bloodGroup: data.bloodGroup || null } : {}),
+          ...(data.phone !== undefined ? { phone: data.phone || null } : {}),
+          ...(data.email !== undefined ? { email: data.email || null } : {}),
+          ...(data.address !== undefined ? { address: data.address || null } : {}),
+          ...(data.emergencyName !== undefined ? { emergencyName: data.emergencyName || null } : {}),
+          ...(data.emergencyPhone !== undefined ? { emergencyPhone: data.emergencyPhone || null } : {}),
+          ...(data.status !== undefined ? { status: data.status } : {}),
+        },
+      });
+      await patientAudit("PATIENT_UPDATED", req, patient.id);
+      res.json({ success: true, message: "Patient record updated successfully.", data: patient });
+    } catch (error) {
+      console.error("Patient update failed:", error);
+      res.status(500).json({ success: false, message: "Unable to update patient record." });
+    }
+  },
+);
+
+// ================= DEPARTMENT MANAGEMENT =================
+
+const departmentSchema = z.object({
+  code: z.string().trim().min(2).max(20)
+    .regex(/^[A-Za-z0-9_-]+$/),
+  name: z.string().trim().min(2).max(100),
+  description: z.string().trim().max(500).nullable().optional(),
+});
+
+const departmentUpdateSchema = departmentSchema.partial();
+
+const doctorSchema = z.object({
+  employeeNo: z.string().trim().min(2).max(30),
+  firstName: z.string().trim().min(1).max(80),
+  lastName: z.string().trim().min(1).max(80),
+  email: z.string().trim().email().max(150).or(z.literal("")).nullable().optional(),
+  phone: z.string().trim().max(30).nullable().optional(),
+  hiredAt: z.string().nullable().optional(),
+  status: z.enum(["ACTIVE", "INACTIVE", "ON_LEAVE"]).default("ACTIVE"),
+  departmentId: z.string().uuid().nullable().optional(),
+  licenseNumber: z.string().trim().min(2).max(60),
+  specialization: z.string().trim().max(120).nullable().optional(),
+  consultationFee: z.coerce.number().min(0).max(999999999).default(0),
+});
+
+const doctorUpdateSchema = doctorSchema.partial();
+
+async function managementAudit(
+  action: string,
+  req: Request,
+  entityType: string,
+  entityId: string,
+) {
+  const auth = (req as AuthRequest).auth;
+  await prisma.auditLog.create({
+    data: {
+      action,
+      entityType,
+      entityId,
+      userId: auth?.userId,
+      ipAddress: req.ip,
+    },
+  });
+}
+
+// List and search departments
+app.get(
+  "/api/departments",
+  authenticate,
+  requirePermission("departments.read"),
+  async (req, res) => {
+    try {
+      const search = typeof req.query.search === "string"
+        ? req.query.search.trim() : "";
+
+      const departments = await prisma.department.findMany({
+        where: search ? {
+          OR: [
+            { code: { contains: search, mode: "insensitive" } },
+            { name: { contains: search, mode: "insensitive" } },
+          ],
+        } : {},
+        include: {
+          _count: { select: { employees: true, doctors: true } },
+        },
+        orderBy: { name: "asc" },
+      });
+
+      res.json({ success: true, data: departments });
+    } catch (error) {
+      console.error("Department listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve departments.",
+      });
+    }
+  },
+);
+
+// Create department
+app.post(
+  "/api/departments",
+  authenticate,
+  requirePermission("departments.manage"),
+  async (req, res) => {
+    const parsed = departmentSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please check the department details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const department = await prisma.department.create({
+        data: {
+          code: parsed.data.code,
+          name: parsed.data.name,
+          description: parsed.data.description || null,
+        },
+      });
+
+      await managementAudit(
+        "DEPARTMENT_CREATED", req, "DEPARTMENT", department.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Department created successfully.",
+        data: department,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Department code or name already exists.",
+        });
+        return;
+      }
+
+      console.error("Department creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create department.",
+      });
+    }
+  },
+);
+
+// Update department
+app.patch(
+  "/api/departments/:id",
+  authenticate,
+  requirePermission("departments.manage"),
+  async (req, res) => {
+    const parsed = departmentUpdateSchema.safeParse(req.body);
+    const departmentId = Array.isArray(req.params.id)
+      ? req.params.id[0] : req.params.id;
+
+    if (
+      !parsed.success ||
+      Object.keys(parsed.success ? parsed.data : {}).length === 0 ||
+      !departmentId
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid department details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const department = await prisma.department.update({
+        where: { id: departmentId },
+        data: {
+          ...(parsed.data.code !== undefined
+            ? { code: parsed.data.code } : {}),
+          ...(parsed.data.name !== undefined
+            ? { name: parsed.data.name } : {}),
+          ...(parsed.data.description !== undefined
+            ? { description: parsed.data.description } : {}),
+        },
+      });
+
+      await managementAudit(
+        "DEPARTMENT_UPDATED", req, "DEPARTMENT", department.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Department updated successfully.",
+        data: department,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Department code or name already exists.",
+        });
+        return;
+      }
+
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "P2025"
+      ) {
+        res.status(404).json({
+          success: false,
+          message: "Department not found.",
+        });
+        return;
+      }
+
+      console.error("Department update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update department.",
+      });
+    }
+  },
+);
+
+// ================= DOCTOR MANAGEMENT =================
+
+// List and search doctors
+app.get(
+  "/api/doctors",
+  authenticate,
+  requirePermission("doctors.read"),
+  async (req, res) => {
+    try {
+      const search = typeof req.query.search === "string"
+        ? req.query.search.trim() : "";
+      const departmentId = typeof req.query.departmentId === "string"
+        ? req.query.departmentId : undefined;
+
+      const doctors = await prisma.doctor.findMany({
+        where: {
+          ...(departmentId ? { departmentId } : {}),
+          ...(search ? {
+            OR: [
+              { licenseNumber: { contains: search, mode: "insensitive" } },
+              { specialization: { contains: search, mode: "insensitive" } },
+              { employee: { firstName: { contains: search, mode: "insensitive" } } },
+              { employee: { lastName: { contains: search, mode: "insensitive" } } },
+              { employee: { employeeNo: { contains: search, mode: "insensitive" } } },
+            ],
+          } : {}),
+        },
+        include: {
+          employee: true,
+          department: true,
+        },
+        orderBy: { createdAt: "desc" },
+      });
+
+      res.json({ success: true, data: doctors });
+    } catch (error) {
+      console.error("Doctor listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve doctors.",
+      });
+    }
+  },
+);
+
+// Register employee and doctor together
+app.post(
+  "/api/doctors",
+  authenticate,
+  requirePermission("doctors.manage"),
+  async (req, res) => {
+    const parsed = doctorSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please check the doctor details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      if (data.departmentId) {
+        const department = await prisma.department.findUnique({
+          where: { id: data.departmentId },
+          select: { id: true },
+        });
+
+        if (!department) {
+          res.status(400).json({
+            success: false,
+            message: "Selected department does not exist.",
+          });
+          return;
+        }
+      }
+
+      const doctor = await prisma.$transaction(async (tx) => {
+        const employee = await tx.employee.create({
+          data: {
+            employeeNo: data.employeeNo,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            email: data.email || null,
+            phone: data.phone || null,
+            jobTitle: "Doctor",
+            status: data.status,
+            hiredAt: data.hiredAt ? new Date(data.hiredAt) : null,
+            departmentId: data.departmentId || null,
+          },
+        });
+
+        return tx.doctor.create({
+          data: {
+            employeeId: employee.id,
+            departmentId: data.departmentId || null,
+            licenseNumber: data.licenseNumber,
+            specialization: data.specialization || null,
+            consultationFee: data.consultationFee,
+          },
+          include: {
+            employee: true,
+            department: true,
+          },
+        });
+      });
+
+      await managementAudit(
+        "DOCTOR_REGISTERED", req, "DOCTOR", doctor.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Doctor registered successfully.",
+        data: doctor,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Employee number, email or medical license already exists.",
+        });
+        return;
+      }
+
+      console.error("Doctor registration failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to register doctor.",
+      });
+    }
+  },
+);
+
+// Retrieve one doctor
+app.get(
+  "/api/doctors/:id",
+  authenticate,
+  requirePermission("doctors.read"),
+  async (req, res) => {
+    const doctorId = Array.isArray(req.params.id)
+      ? req.params.id[0] : req.params.id;
+
+    if (!doctorId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid doctor identifier.",
+      });
+      return;
+    }
+
+    try {
+      const doctor = await prisma.doctor.findUnique({
+        where: { id: doctorId },
+        include: {
+          employee: true,
+          department: true,
+        },
+      });
+
+      if (!doctor) {
+        res.status(404).json({
+          success: false,
+          message: "Doctor not found.",
+        });
+        return;
+      }
+
+      res.json({ success: true, data: doctor });
+    } catch (error) {
+      console.error("Doctor retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve doctor.",
+      });
+    }
+  },
+);
+
+// Update doctor and linked employee
+app.patch(
+  "/api/doctors/:id",
+  authenticate,
+  requirePermission("doctors.manage"),
+  async (req, res) => {
+    const parsed = doctorUpdateSchema.safeParse(req.body);
+    const doctorId = Array.isArray(req.params.id)
+      ? req.params.id[0] : req.params.id;
+
+    if (
+      !parsed.success ||
+      Object.keys(parsed.success ? parsed.data : {}).length === 0 ||
+      !doctorId
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid doctor details to update.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      const existing = await prisma.doctor.findUnique({
+        where: { id: doctorId },
+        select: { id: true, employeeId: true },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Doctor not found.",
+        });
+        return;
+      }
+
+      if (data.departmentId) {
+        const department = await prisma.department.findUnique({
+          where: { id: data.departmentId },
+          select: { id: true },
+        });
+
+        if (!department) {
+          res.status(400).json({
+            success: false,
+            message: "Selected department does not exist.",
+          });
+          return;
+        }
+      }
+
+      const doctor = await prisma.$transaction(async (tx) => {
+        await tx.employee.update({
+          where: { id: existing.employeeId },
+          data: {
+            ...(data.employeeNo !== undefined
+              ? { employeeNo: data.employeeNo } : {}),
+            ...(data.firstName !== undefined
+              ? { firstName: data.firstName } : {}),
+            ...(data.lastName !== undefined
+              ? { lastName: data.lastName } : {}),
+            ...(data.email !== undefined
+              ? { email: data.email || null } : {}),
+            ...(data.phone !== undefined
+              ? { phone: data.phone || null } : {}),
+            ...(data.status !== undefined
+              ? { status: data.status } : {}),
+            ...(data.hiredAt !== undefined
+              ? { hiredAt: data.hiredAt ? new Date(data.hiredAt) : null } : {}),
+            ...(data.departmentId !== undefined
+              ? { departmentId: data.departmentId || null } : {}),
+          },
+        });
+
+        return tx.doctor.update({
+          where: { id: doctorId },
+          data: {
+            ...(data.departmentId !== undefined
+              ? { departmentId: data.departmentId || null } : {}),
+            ...(data.licenseNumber !== undefined
+              ? { licenseNumber: data.licenseNumber } : {}),
+            ...(data.specialization !== undefined
+              ? { specialization: data.specialization || null } : {}),
+            ...(data.consultationFee !== undefined
+              ? { consultationFee: data.consultationFee } : {}),
+          },
+          include: {
+            employee: true,
+            department: true,
+          },
+        });
+      });
+
+      await managementAudit(
+        "DOCTOR_UPDATED", req, "DOCTOR", doctor.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Doctor updated successfully.",
+        data: doctor,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Employee number, email or medical license already exists.",
+        });
+        return;
+      }
+
+      console.error("Doctor update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update doctor.",
+      });
+    }
+  },
+);
+
+app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  res.status(500).json({
+    success: false,
+    message: "An unexpected server error occurred.",
+  });
+});
+
+const server = app.listen(PORT, () => {
   console.log(`H-Bee HMS API running at http://localhost:${PORT}`);
 });
+
+async function shutdown() {
+  server.close();
+  await prisma.$disconnect();
+  process.exit(0);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

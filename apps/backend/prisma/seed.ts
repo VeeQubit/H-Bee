@@ -1,4 +1,4 @@
-import "dotenv/config";
+﻿import "dotenv/config";
 import { PrismaClient, RoleCode } from "@prisma/client";
 
 const prisma = new PrismaClient();
@@ -11,8 +11,8 @@ const roles = [
     permissions: [
       "dashboard.read", "users.manage", "roles.manage",
       "patients.read", "patients.create", "patients.update",
-      "patients.documents.manage", "doctors.manage",
-      "departments.manage", "appointments.manage",
+      "patients.documents.manage", "doctors.read", "doctors.manage",
+      "departments.read", "departments.manage", "appointments.manage",
       "admissions.manage", "medical_records.read",
       "medical_records.manage", "laboratory.manage",
       "pharmacy.manage", "billing.manage", "staff.manage",
