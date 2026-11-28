@@ -837,6 +837,652 @@ async function managementAudit(
     },
   });
 }
+// ==========================================
+// ADMISSION MANAGEMENT
+// ==========================================
+
+const admissionCreateSchema = z.object({
+  patientId: z.string().uuid(),
+  departmentId: z.string().uuid(),
+  attendingDoctorId: z.string().uuid().optional().nullable(),
+  reason: z.string().trim().min(1).max(1000),
+  bedNumber: z.string().trim().max(50).optional().nullable(),
+  admittedAt: z.string().datetime().optional(),
+});
+
+const admissionUpdateSchema = z.object({
+  attendingDoctorId: z.string().uuid().optional().nullable(),
+  reason: z.string().trim().min(1).max(1000).optional(),
+  bedNumber: z.string().trim().max(50).optional().nullable(),
+});
+
+const admissionTransferSchema = z.object({
+  departmentId: z.string().uuid(),
+  attendingDoctorId: z.string().uuid().optional().nullable(),
+  reason: z.string().trim().min(1).max(1000).optional(),
+  bedNumber: z.string().trim().max(50).optional().nullable(),
+});
+
+const admissionDischargeSchema = z.object({
+  dischargedAt: z.string().datetime().optional(),
+});
+
+function admissionPermission(mode: "read" | "create" | "update") {
+  return (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    const permissions =
+      (req as AuthRequest).auth?.permissions ?? [];
+
+    const allowed: Record<typeof mode, string[]> = {
+      read: ["admissions.read", "admissions.manage"],
+      create: ["admissions.create", "admissions.manage"],
+      update: ["admissions.update", "admissions.manage"],
+    };
+
+    if (!allowed[mode].some((permission) =>
+      permissions.includes(permission)
+    )) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+const admissionInclude = {
+  patient: {
+    select: {
+      id: true,
+      patientNo: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+      status: true,
+    },
+  },
+  department: {
+    select: {
+      id: true,
+      code: true,
+      name: true,
+    },
+  },
+  attendingDoctor: {
+    include: {
+      employee: {
+        select: {
+          firstName: true,
+          lastName: true,
+          employeeNo: true,
+          status: true,
+        },
+      },
+    },
+  },
+};
+
+function generateAdmissionNumber() {
+  const date = new Date()
+    .toISOString()
+    .slice(0, 10)
+    .replace(/-/g, "");
+
+  return `ADM-${date}-${globalThis.crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+}
+
+async function validateAdmissionResources(
+  patientId: string,
+  departmentId: string,
+  attendingDoctorId?: string | null,
+) {
+  const [patient, department] = await Promise.all([
+    prisma.patient.findUnique({
+      where: { id: patientId },
+      select: { id: true, status: true },
+    }),
+    prisma.department.findUnique({
+      where: { id: departmentId },
+      select: { id: true },
+    }),
+  ]);
+
+  if (!patient || patient.status !== "ACTIVE") {
+    return "The selected patient does not exist or is inactive.";
+  }
+
+  if (!department) {
+    return "The selected department does not exist.";
+  }
+
+  if (attendingDoctorId) {
+    const doctor = await prisma.doctor.findUnique({
+      where: { id: attendingDoctorId },
+      include: {
+        employee: {
+          select: { status: true },
+        },
+      },
+    });
+
+    if (!doctor || doctor.employee.status !== "ACTIVE") {
+      return "The selected doctor does not exist or is inactive.";
+    }
+
+    if (doctor.departmentId !== departmentId) {
+      return "The selected doctor does not belong to this department.";
+    }
+  }
+
+  return null;
+}
+// GET ALL ADMISSIONS
+app.get(
+  "/api/admissions",
+  authenticate,
+  admissionPermission("read"),
+  async (req: Request, res: Response) => {
+    try {
+      const search = String(req.query.search ?? "").trim();
+      const status = String(req.query.status ?? "");
+      const departmentId = String(req.query.departmentId ?? "");
+      const patientId = String(req.query.patientId ?? "");
+
+      const validStatuses = [
+        "ADMITTED",
+        "DISCHARGED",
+        "TRANSFERRED",
+      ];
+
+      if (status && !validStatuses.includes(status)) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid admission status.",
+        });
+        return;
+      }
+
+      const admissions = await prisma.admission.findMany({
+        where: {
+          ...(status ? {
+            status: status as
+              | "ADMITTED"
+              | "DISCHARGED"
+              | "TRANSFERRED"
+          } : {}),
+          ...(departmentId ? { departmentId } : {}),
+          ...(patientId ? { patientId } : {}),
+          ...(search
+            ? {
+              OR: [
+                {
+                  admissionNo: {
+                    contains: search,
+                    mode: "insensitive",
+                  },
+                },
+                {
+                  bedNumber: {
+                    contains: search,
+                    mode: "insensitive",
+                  },
+                },
+                {
+                  patient: {
+                    OR: [
+                      {
+                        firstName: {
+                          contains: search,
+                          mode: "insensitive",
+                        },
+                      },
+                      {
+                        lastName: {
+                          contains: search,
+                          mode: "insensitive",
+                        },
+                      },
+                      {
+                        patientNo: {
+                          contains: search,
+                          mode: "insensitive",
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }
+            : {}),
+        },
+        include: admissionInclude,
+        orderBy: { admittedAt: "desc" },
+        take: 200,
+      });
+
+      res.json({
+        success: true,
+        data: admissions,
+      });
+    } catch (error) {
+      console.error("List admissions error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve admissions.",
+      });
+    }
+  },
+);
+
+// GET ADMISSION DETAILS
+app.get(
+  "/api/admissions/:id",
+  authenticate,
+  admissionPermission("read"),
+  async (req: Request, res: Response) => {
+    try {
+      const admission = await prisma.admission.findUnique({
+        where: { id: String(req.params.id) },
+        include: admissionInclude,
+      });
+
+      if (!admission) {
+        res.status(404).json({
+          success: false,
+          message: "Admission not found.",
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: admission,
+      });
+    } catch (error) {
+      console.error("Get admission error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to retrieve admission details.",
+      });
+    }
+  },
+);
+
+// CREATE ADMISSION
+app.post(
+  "/api/admissions",
+  authenticate,
+  admissionPermission("create"),
+  async (req: Request, res: Response) => {
+    try {
+      const parsed = admissionCreateSchema.safeParse(req.body);
+
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid admission information.",
+          errors: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const data = parsed.data;
+
+      const validationError = await validateAdmissionResources(
+        data.patientId,
+        data.departmentId,
+        data.attendingDoctorId,
+      );
+
+      if (validationError) {
+        res.status(400).json({
+          success: false,
+          message: validationError,
+        });
+        return;
+      }
+
+      const existingAdmission = await prisma.admission.findFirst({
+        where: {
+          patientId: data.patientId,
+          status: "ADMITTED",
+        },
+      });
+
+      if (existingAdmission) {
+        res.status(409).json({
+          success: false,
+          message: "This patient already has an active admission.",
+        });
+        return;
+      }
+
+      const admittedAt = data.admittedAt
+        ? new Date(data.admittedAt)
+        : new Date();
+
+      const admission = await prisma.admission.create({
+        data: {
+          admissionNo: generateAdmissionNumber(),
+          patientId: data.patientId,
+          departmentId: data.departmentId,
+          attendingDoctorId: data.attendingDoctorId ?? null,
+          reason: data.reason,
+          bedNumber: data.bedNumber ?? null,
+          admittedAt,
+        },
+        include: admissionInclude,
+      });
+
+      await managementAudit(
+        "ADMISSION_CREATED",
+        req,
+        "Admission",
+        admission.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Patient admitted successfully.",
+        data: admission,
+      });
+    } catch (error) {
+      console.error("Create admission error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to create admission.",
+      });
+    }
+  },
+);
+
+// UPDATE ADMISSION DETAILS
+app.patch(
+  "/api/admissions/:id",
+  authenticate,
+  admissionPermission("update"),
+  async (req: Request, res: Response) => {
+    try {
+      const parsed = admissionUpdateSchema.safeParse(req.body);
+
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid admission information.",
+          errors: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const existing = await prisma.admission.findUnique({
+        where: { id: String(req.params.id) },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Admission not found.",
+        });
+        return;
+      }
+
+      if (existing.status !== "ADMITTED") {
+        res.status(409).json({
+          success: false,
+          message: "Only active admissions can be updated.",
+        });
+        return;
+      }
+
+      const data = parsed.data;
+
+      if (data.attendingDoctorId !== undefined) {
+        const validationError = await validateAdmissionResources(
+          existing.patientId,
+          existing.departmentId,
+          data.attendingDoctorId,
+        );
+
+        if (validationError) {
+          res.status(400).json({
+            success: false,
+            message: validationError,
+          });
+          return;
+        }
+      }
+
+      const admission = await prisma.admission.update({
+        where: { id: existing.id },
+        data,
+        include: admissionInclude,
+      });
+
+      await managementAudit(
+        "ADMISSION_UPDATED",
+        req,
+        "Admission",
+        admission.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Admission updated successfully.",
+        data: admission,
+      });
+    } catch (error) {
+      console.error("Update admission error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to update admission.",
+      });
+    }
+  },
+);
+
+// TRANSFER PATIENT TO ANOTHER DEPARTMENT
+app.patch(
+  "/api/admissions/:id/transfer",
+  authenticate,
+  admissionPermission("update"),
+  async (req: Request, res: Response) => {
+    try {
+      const parsed = admissionTransferSchema.safeParse(req.body);
+
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid transfer information.",
+          errors: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const existing = await prisma.admission.findUnique({
+        where: { id: String(req.params.id) },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Admission not found.",
+        });
+        return;
+      }
+
+      if (existing.status !== "ADMITTED") {
+        res.status(409).json({
+          success: false,
+          message: "Only active admissions can be transferred.",
+        });
+        return;
+      }
+
+      const data = parsed.data;
+
+      if (data.departmentId === existing.departmentId) {
+        res.status(400).json({
+          success: false,
+          message: "The destination department must be different.",
+        });
+        return;
+      }
+
+      const validationError = await validateAdmissionResources(
+        existing.patientId,
+        data.departmentId,
+        data.attendingDoctorId,
+      );
+
+      if (validationError) {
+        res.status(400).json({
+          success: false,
+          message: validationError,
+        });
+        return;
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        await tx.admission.update({
+          where: { id: existing.id },
+          data: { status: "TRANSFERRED" },
+        });
+
+        return tx.admission.create({
+          data: {
+            admissionNo: generateAdmissionNumber(),
+            patientId: existing.patientId,
+            departmentId: data.departmentId,
+            attendingDoctorId: data.attendingDoctorId ?? null,
+            reason: data.reason ?? existing.reason,
+            bedNumber: data.bedNumber ?? null,
+            admittedAt: new Date(),
+          },
+          include: admissionInclude,
+        });
+      });
+
+      await managementAudit(
+        "ADMISSION_TRANSFERRED",
+        req,
+        "Admission",
+        existing.id,
+      );
+
+      await managementAudit(
+        "ADMISSION_CREATED_AFTER_TRANSFER",
+        req,
+        "Admission",
+        result.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Patient transferred successfully.",
+        data: result,
+      });
+    } catch (error) {
+      console.error("Transfer admission error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to transfer patient.",
+      });
+    }
+  },
+);
+
+// DISCHARGE PATIENT
+app.patch(
+  "/api/admissions/:id/discharge",
+  authenticate,
+  admissionPermission("update"),
+  async (req: Request, res: Response) => {
+    try {
+      const parsed = admissionDischargeSchema.safeParse(req.body);
+
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid discharge information.",
+          errors: parsed.error.flatten(),
+        });
+        return;
+      }
+
+      const existing = await prisma.admission.findUnique({
+        where: { id: String(req.params.id) },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Admission not found.",
+        });
+        return;
+      }
+
+      if (existing.status !== "ADMITTED") {
+        res.status(409).json({
+          success: false,
+          message: "Only active admissions can be discharged.",
+        });
+        return;
+      }
+
+      const dischargedAt = parsed.data.dischargedAt
+        ? new Date(parsed.data.dischargedAt)
+        : new Date();
+
+      if (dischargedAt < existing.admittedAt) {
+        res.status(400).json({
+          success: false,
+          message: "Discharge date cannot be before admission date.",
+        });
+        return;
+      }
+
+      const admission = await prisma.admission.update({
+        where: { id: existing.id },
+        data: {
+          status: "DISCHARGED",
+          dischargedAt,
+        },
+        include: admissionInclude,
+      });
+
+      await managementAudit(
+        "ADMISSION_DISCHARGED",
+        req,
+        "Admission",
+        admission.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Patient discharged successfully.",
+        data: admission,
+      });
+    } catch (error) {
+      console.error("Discharge admission error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to discharge patient.",
+      });
+    }
+  },
+);
 
 const appointmentCreateSchema = z.object({
   patientId: z.string().uuid(),

@@ -1,7 +1,8 @@
-import PatientsPage from "./PatientsPage";
+﻿import PatientsPage from "./PatientsPage";
 import DepartmentsDoctorsPage from "./DepartmentsDoctorsPage";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AppointmentsPage from "./AppointmentsPage";
+import AdmissionsPage from "./AdmissionsPage";
 import axios from "axios";
 import {
   Activity,
@@ -29,6 +30,7 @@ import {
   Building2,
 
   Stethoscope,
+  BedDouble,
 } from "lucide-react";
 
 const api = axios.create({
@@ -131,6 +133,7 @@ const navigation = [
   { label: "Departments", icon: Building2, permission: "departments.read" },
   { label: "Doctors", icon: Stethoscope, permission: "doctors.read" },
   { label: "Appointments", icon: CalendarDays, permission: "appointments.read" },
+  { label: "Admissions", icon: BedDouble, permission: "admissions.read" },
   { label: "Medical records", icon: ClipboardList, permission: "medical_records.read" },
   { label: "Laboratory", icon: FlaskConical, permission: "laboratory.read" },
   { label: "Pharmacy", icon: Pill, permission: "pharmacy.read" },
@@ -150,7 +153,7 @@ function getRoleNames(user: StaffUser): string {
   return (user.roles ?? [])
     .map((role) => typeof role === "string" ? role : role.name ?? role.code ?? "")
     .filter(Boolean)
-    .join(" Â· ") || "Hospital Staff";
+    .join(" Ã‚Â· ") || "Hospital Staff";
 }
 
 function LoginScreen({
@@ -198,14 +201,14 @@ function LoginScreen({
 
         <div className="brand-footer">
           <ShieldCheck size={17} />
-          <span>Private staff workspace Â· Secure access</span>
+          <span>Private staff workspace Ã‚Â· Secure access</span>
         </div>
         <div className="brand-decoration brand-decoration-one" />
         <div className="brand-decoration brand-decoration-two" />
       </section>
 
       <section className="login-form-panel">
-        <div className="login-top-note">STAFF PORTAL <span>â€¢</span> INTERNAL ACCESS</div>
+        <div className="login-top-note">STAFF PORTAL <span>Ã¢â‚¬Â¢</span> INTERNAL ACCESS</div>
 
         <div className="login-card">
           <div className="login-icon"><LockKeyhole size={23} /></div>
@@ -272,7 +275,7 @@ function LoginScreen({
         </div>
 
         <footer className="login-footer">
-          <span>Â© {new Date().getFullYear()} H-Bee Hospital Management System</span>
+          <span>Ã‚Â© {new Date().getFullYear()} H-Bee Hospital Management System</span>
           <span>Authorized staff only</span>
         </footer>
       </section>
@@ -293,10 +296,13 @@ function Dashboard({
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const permissions = useMemo(() => getPermissions(user), [user]);
   const visibleNavigation = navigation.filter((item) =>
-    item.label === "Appointments"
-      ? ["appointments.read", "appointments.manage", "appointments.update"]
-        .some((permission) => permissions.includes(permission))
-      : permissions.includes(item.permission),
+    item.label === "Admissions"
+      ? ["admissions.read", "admissions.manage", "admissions.create", "admissions.update"]
+          .some((permission) => permissions.includes(permission))
+      : item.label === "Appointments"
+        ? ["appointments.read", "appointments.manage", "appointments.update"]
+            .some((permission) => permissions.includes(permission))
+        : permissions.includes(item.permission),
   );
 
   const displayName = user.name || user.username || "Staff member";
@@ -414,6 +420,8 @@ function Dashboard({
             <DepartmentsDoctorsPage token={token} permissions={permissions} />
           ) : activePage === "Appointments" ? (
             <AppointmentsPage token={token} permissions={permissions} />
+          ) : activePage === "Admissions" ? (
+            <AdmissionsPage token={token} permissions={permissions} />
           ) : (
             <section className="module-placeholder">
               <div className="module-placeholder-icon">
@@ -465,8 +473,13 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
-    await signOut();
-    setSession(null);
+    try {
+      await signOut();
+    } catch (error) {
+      console.error("Server logout request failed:", error);
+    } finally {
+      setSession(null);
+    }
   }, []);
 
   if (checkingSession) {
