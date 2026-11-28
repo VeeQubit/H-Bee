@@ -66,6 +66,7 @@ function unwrap<T>(response: any): T {
 
 function asArray<T>(value: any): T[] {
   if (Array.isArray(value)) return value;
+  if (Array.isArray(value?.patients)) return value.patients;
   if (Array.isArray(value?.items)) return value.items;
   if (Array.isArray(value?.data)) return value.data;
   return [];
@@ -607,4 +608,3 @@ export default function AdmissionsPage({
     </section>
   );
 }
-

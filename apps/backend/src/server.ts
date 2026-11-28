@@ -1,4 +1,4 @@
-import express, { type Request, type Response, type NextFunction } from "express";
+﻿import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
@@ -568,7 +568,7 @@ app.post(
 
 
 
-// Patient management â€” staff-only patient records.
+// Patient management Ã¢â‚¬â€ staff-only patient records.
 const patientCreateSchema = z.object({
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
@@ -2644,6 +2644,414 @@ app.patch(
     }
   },
 );
+
+// ================= EMR API ROUTES =================
+
+const medicalRecordCreateSchema = z.object({
+  patientId: z.string().uuid(),
+  doctorId: z.string().uuid().optional(),
+  appointmentId: z.string().uuid().optional().nullable(),
+  admissionId: z.string().uuid().optional().nullable(),
+  diagnosis: z.string().trim().min(1).max(5000),
+  treatmentPlan: z.string().trim().max(10000).optional().nullable(),
+  notes: z.string().trim().max(10000).optional().nullable(),
+});
+
+function medicalRecordPermission(mode: "read" | "write") {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const auth = (req as AuthRequest).auth;
+
+    if (!auth) {
+      res.status(401).json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const allowed = mode === "read"
+      ? auth.permissions.includes("medical_records.read") ||
+        auth.permissions.includes("medical_records.manage")
+      : auth.permissions.includes("medical_records.manage");
+
+    if (!allowed) {
+      res.status(403).json({ success: false, message: "You do not have permission to access this operation." });
+      return;
+    }
+
+    next();
+  };
+}
+
+const medicalRecordInclude = {
+  patient: {
+    select: {
+      id: true,
+      patientNo: true,
+      firstName: true,
+      lastName: true,
+      dateOfBirth: true,
+      gender: true,
+      bloodGroup: true,
+    },
+  },
+  doctor: {
+    select: {
+      id: true,
+      licenseNumber: true,
+      specialization: true,
+      employee: {
+        select: {
+          firstName: true,
+          lastName: true,
+          employeeNo: true,
+        },
+      },
+    },
+  },
+  appointment: {
+    select: {
+      id: true,
+      scheduledAt: true,
+      status: true,
+      reason: true,
+    },
+  },
+  admission: {
+    select: {
+      id: true,
+      admissionNo: true,
+      status: true,
+      admittedAt: true,
+      dischargedAt: true,
+    },
+  },
+};
+
+// List and search medical records.
+app.get(
+  "/api/medical-records",
+  authenticate,
+  medicalRecordPermission("read"),
+  async (req, res) => {
+    try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 20));
+      const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+      const patientId = typeof req.query.patientId === "string" ? req.query.patientId : undefined;
+
+      const where = {
+        ...(patientId ? { patientId } : {}),
+        ...(search ? {
+          OR: [
+            { diagnosis: { contains: search, mode: "insensitive" as const } },
+            { patient: { patientNo: { contains: search, mode: "insensitive" as const } } },
+            { patient: { firstName: { contains: search, mode: "insensitive" as const } } },
+            { patient: { lastName: { contains: search, mode: "insensitive" as const } } },
+            { doctor: { employee: { firstName: { contains: search, mode: "insensitive" as const } } } },
+            { doctor: { employee: { lastName: { contains: search, mode: "insensitive" as const } } } },
+          ],
+        } : {}),
+      };
+
+      const [records, total] = await prisma.$transaction([
+        prisma.medicalRecord.findMany({
+          where,
+          include: medicalRecordInclude,
+          orderBy: { recordedAt: "desc" },
+          skip: (page - 1) * pageSize,
+          take: pageSize,
+        }),
+        prisma.medicalRecord.count({ where }),
+      ]);
+
+      res.json({
+        success: true,
+        data: records,
+        pagination: {
+          page,
+          pageSize,
+          total,
+          totalPages: Math.ceil(total / pageSize),
+        },
+      });
+    } catch (error) {
+      console.error("Medical record listing failed:", error);
+      res.status(500).json({ success: false, message: "Unable to retrieve medical records." });
+    }
+  },
+);
+
+// Retrieve a patient's medical history.
+app.get(
+  "/api/patients/:id/medical-records",
+  authenticate,
+  medicalRecordPermission("read"),
+  async (req, res) => {
+    const patientId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+    if (!patientId) {
+      res.status(400).json({ success: false, message: "Invalid patient identifier." });
+      return;
+    }
+
+    try {
+      const patient = await prisma.patient.findUnique({
+        where: { id: patientId },
+        select: { id: true, patientNo: true, firstName: true, lastName: true },
+      });
+
+      if (!patient) {
+        res.status(404).json({ success: false, message: "Patient not found." });
+        return;
+      }
+
+      const records = await prisma.medicalRecord.findMany({
+        where: { patientId },
+        include: medicalRecordInclude,
+        orderBy: { recordedAt: "desc" },
+      });
+
+      await patientAudit("PATIENT_MEDICAL_HISTORY_VIEWED", req, patientId);
+
+      res.json({
+        success: true,
+        data: { patient, records },
+      });
+    } catch (error) {
+      console.error("Patient medical history retrieval failed:", error);
+      res.status(500).json({ success: false, message: "Unable to retrieve patient medical history." });
+    }
+  },
+);
+
+// Retrieve one medical record.
+app.get(
+  "/api/medical-records/:id",
+  authenticate,
+  medicalRecordPermission("read"),
+  async (req, res) => {
+    const recordId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+    if (!recordId) {
+      res.status(400).json({ success: false, message: "Invalid medical record identifier." });
+      return;
+    }
+
+    try {
+      const record = await prisma.medicalRecord.findUnique({
+        where: { id: recordId },
+        include: medicalRecordInclude,
+      });
+
+      if (!record) {
+        res.status(404).json({ success: false, message: "Medical record not found." });
+        return;
+      }
+
+      await patientAudit("MEDICAL_RECORD_VIEWED", req, record.patientId);
+
+      res.json({ success: true, data: record });
+    } catch (error) {
+      console.error("Medical record retrieval failed:", error);
+      res.status(500).json({ success: false, message: "Unable to retrieve medical record." });
+    }
+  },
+);
+
+// Create a medical record.
+app.post(
+  "/api/medical-records",
+  authenticate,
+  medicalRecordPermission("write"),
+  async (req, res) => {
+    const parsed = medicalRecordCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please provide valid medical record details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const auth = (req as AuthRequest).auth;
+
+      if (!auth) {
+        res.status(401).json({ success: false, message: "Authentication required." });
+        return;
+      }
+
+      const data = parsed.data;
+      let doctorId = data.doctorId;
+
+      // A doctor must always create records under their own profile.
+      if (auth.roles.includes("DOCTOR")) {
+        const ownDoctor = await prisma.doctor.findFirst({
+          where: {
+            employee: { userId: auth.userId },
+          },
+          select: {
+            id: true,
+            employee: { select: { status: true } },
+          },
+        });
+
+        if (!ownDoctor || ownDoctor.employee.status !== "ACTIVE") {
+          res.status(403).json({
+            success: false,
+            message: "No active doctor profile is linked to this account.",
+          });
+          return;
+        }
+
+        if (doctorId && doctorId !== ownDoctor.id) {
+          res.status(403).json({
+            success: false,
+            message: "Doctors can only create records under their own profile.",
+          });
+          return;
+        }
+
+        doctorId = ownDoctor.id;
+      }
+
+      if (!doctorId) {
+        res.status(400).json({
+          success: false,
+          message: "A doctor must be selected for this medical record.",
+        });
+        return;
+      }
+
+      const [patient, doctor] = await Promise.all([
+        prisma.patient.findUnique({
+          where: { id: data.patientId },
+          select: { id: true },
+        }),
+        prisma.doctor.findUnique({
+          where: { id: doctorId },
+          select: {
+            id: true,
+            employee: { select: { status: true } },
+          },
+        }),
+      ]);
+
+      if (!patient) {
+        res.status(404).json({ success: false, message: "Patient not found." });
+        return;
+      }
+
+      if (!doctor || doctor.employee.status !== "ACTIVE") {
+        res.status(400).json({
+          success: false,
+          message: "The selected doctor does not have an active employee profile.",
+        });
+        return;
+      }
+
+      if (data.appointmentId) {
+        const appointment = await prisma.appointment.findUnique({
+          where: { id: data.appointmentId },
+          select: { id: true, patientId: true, doctorId: true, status: true },
+        });
+
+        if (!appointment) {
+          res.status(404).json({ success: false, message: "Appointment not found." });
+          return;
+        }
+
+        if (
+          appointment.patientId !== data.patientId ||
+          appointment.doctorId !== doctorId
+        ) {
+          res.status(400).json({
+            success: false,
+            message: "The appointment must belong to the selected patient and doctor.",
+          });
+          return;
+        }
+
+        if (appointment.status !== "COMPLETED") {
+          res.status(400).json({
+            success: false,
+            message: "A medical record can only be linked to a completed appointment.",
+          });
+          return;
+        }
+
+        const existingRecord = await prisma.medicalRecord.findUnique({
+          where: { appointmentId: data.appointmentId },
+          select: { id: true },
+        });
+
+        if (existingRecord) {
+          res.status(409).json({
+            success: false,
+            message: "A medical record already exists for this appointment.",
+          });
+          return;
+        }
+      }
+
+      if (data.admissionId) {
+        const admission = await prisma.admission.findUnique({
+          where: { id: data.admissionId },
+          select: { id: true, patientId: true },
+        });
+
+        if (!admission) {
+          res.status(404).json({ success: false, message: "Admission not found." });
+          return;
+        }
+
+        if (admission.patientId !== data.patientId) {
+          res.status(400).json({
+            success: false,
+            message: "The admission must belong to the selected patient.",
+          });
+          return;
+        }
+      }
+
+      const record = await prisma.medicalRecord.create({
+        data: {
+          patientId: data.patientId,
+          doctorId,
+          appointmentId: data.appointmentId || null,
+          admissionId: data.admissionId || null,
+          diagnosis: data.diagnosis,
+          treatmentPlan: data.treatmentPlan || null,
+          notes: data.notes || null,
+        },
+        include: medicalRecordInclude,
+      });
+
+      await managementAudit(
+        "MEDICAL_RECORD_CREATED",
+        req,
+        "MEDICAL_RECORD",
+        record.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Medical record created successfully.",
+        data: record,
+      });
+    } catch (error) {
+      console.error("Medical record creation failed:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Unable to create medical record.",
+      });
+    }
+  },
+);
+
+// ================= END EMR API ROUTES =================
+
 app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({
     success: false,

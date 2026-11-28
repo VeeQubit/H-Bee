@@ -1,4 +1,5 @@
-﻿import PatientsPage from "./PatientsPage";
+﻿import MedicalRecordsPage from "./MedicalRecordsPage";
+import PatientsPage from "./PatientsPage";
 import DepartmentsDoctorsPage from "./DepartmentsDoctorsPage";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AppointmentsPage from "./AppointmentsPage";
@@ -422,6 +423,12 @@ function Dashboard({
             <AppointmentsPage token={token} permissions={permissions} />
           ) : activePage === "Admissions" ? (
             <AdmissionsPage token={token} permissions={permissions} />
+          ) : activePage === "Medical records" ? (
+            <MedicalRecordsPage
+              token={token}
+              permissions={permissions}
+              roles={user.roles ?? []}
+            />
           ) : (
             <section className="module-placeholder">
               <div className="module-placeholder-icon">
