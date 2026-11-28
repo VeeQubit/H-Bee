@@ -101,24 +101,24 @@ enum AttendanceStatus {
 }
 
 model User {
-  id              String     @id @default(uuid()) @db.Uuid
-  username        String     @unique
-  email           String     @unique
-  passwordHash    String
-  status          UserStatus @default(ACTIVE)
-  lastLoginAt     DateTime?
-  createdAt       DateTime   @default(now())
-  updatedAt       DateTime   @updatedAt
+  id           String     @id @default(uuid()) @db.Uuid
+  username     String     @unique
+  email        String     @unique
+  passwordHash String
+  status       UserStatus @default(ACTIVE)
+  lastLoginAt  DateTime?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
 
   roles                 UserRole[]
   employee              Employee?
   refreshTokens         RefreshToken[]
   auditLogs             AuditLog[]
-  createdAppointments   Appointment[] @relation("AppointmentCreator")
+  createdAppointments   Appointment[]     @relation("AppointmentCreator")
   uploadedDocuments     PatientDocument[] @relation("DocumentUploader")
-  enteredLabResults     LabOrderItem[] @relation("LabResultEntry")
-  receivedPayments      Payment[] @relation("PaymentReceiver")
-  reviewedLeaveRequests LeaveRequest[] @relation("LeaveReviewer")
+  enteredLabResults     LabOrderItem[]    @relation("LabResultEntry")
+  receivedPayments      Payment[]         @relation("PaymentReceiver")
+  reviewedLeaveRequests LeaveRequest[]    @relation("LeaveReviewer")
 }
 
 model Role {
@@ -180,47 +180,47 @@ model Employee {
   createdAt    DateTime       @default(now())
   updatedAt    DateTime       @updatedAt
 
-  department Department? @relation(fields: [departmentId], references: [id])
-  user       User?       @relation(fields: [userId], references: [id])
-  doctor     Doctor?
-  attendance EmployeeAttendance[]
+  department    Department?          @relation(fields: [departmentId], references: [id])
+  user          User?                @relation(fields: [userId], references: [id])
+  doctor        Doctor?
+  attendance    EmployeeAttendance[]
   leaveRequests LeaveRequest[]
 }
 
 model Doctor {
-  id               String   @id @default(uuid()) @db.Uuid
-  employeeId       String   @unique @db.Uuid
-  departmentId     String?  @db.Uuid
-  licenseNumber    String   @unique
-  specialization   String?
-  consultationFee  Decimal  @default(0) @db.Decimal(12, 2)
-  createdAt        DateTime @default(now())
+  id              String   @id @default(uuid()) @db.Uuid
+  employeeId      String   @unique @db.Uuid
+  departmentId    String?  @db.Uuid
+  licenseNumber   String   @unique
+  specialization  String?
+  consultationFee Decimal  @default(0) @db.Decimal(12, 2)
+  createdAt       DateTime @default(now())
 
-  employee      Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  department    Department?  @relation(fields: [departmentId], references: [id])
-  appointments  Appointment[]
-  admissions    Admission[]
+  employee       Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department     Department?     @relation(fields: [departmentId], references: [id])
+  appointments   Appointment[]
+  admissions     Admission[]
   medicalRecords MedicalRecord[]
-  prescriptions Prescription[]
-  labOrders     LabOrder[]
+  prescriptions  Prescription[]
+  labOrders      LabOrder[]
 }
 
 model Patient {
-  id              String        @id @default(uuid()) @db.Uuid
-  patientNo       String        @unique
-  firstName       String
-  lastName        String
-  dateOfBirth     DateTime?
-  gender          Gender        @default(UNKNOWN)
-  bloodGroup      String?
-  phone           String?
-  email           String?
-  address         String?
-  emergencyName   String?
-  emergencyPhone  String?
-  status          PatientStatus @default(ACTIVE)
-  registeredAt    DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
+  id             String        @id @default(uuid()) @db.Uuid
+  patientNo      String        @unique
+  firstName      String
+  lastName       String
+  dateOfBirth    DateTime?
+  gender         Gender        @default(UNKNOWN)
+  bloodGroup     String?
+  phone          String?
+  email          String?
+  address        String?
+  emergencyName  String?
+  emergencyPhone String?
+  status         PatientStatus @default(ACTIVE)
+  registeredAt   DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
 
   appointments   Appointment[]
   admissions     Admission[]
@@ -232,22 +232,23 @@ model Patient {
 }
 
 model Appointment {
-  id           String            @id @default(uuid()) @db.Uuid
-  patientId    String            @db.Uuid
-  doctorId     String            @db.Uuid
-  departmentId String            @db.Uuid
-  createdById  String            @db.Uuid
-  scheduledAt  DateTime
-  reason       String?
-  status       AppointmentStatus @default(SCHEDULED)
-  notes        String?
-  createdAt    DateTime          @default(now())
-  updatedAt    DateTime          @updatedAt
+  id              String            @id @default(uuid()) @db.Uuid
+  patientId       String            @db.Uuid
+  doctorId        String            @db.Uuid
+  departmentId    String            @db.Uuid
+  createdById     String            @db.Uuid
+  scheduledAt     DateTime
+  durationMinutes Int               @default(30)
+  reason          String?
+  status          AppointmentStatus @default(SCHEDULED)
+  notes           String?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
 
-  patient    Patient    @relation(fields: [patientId], references: [id])
-  doctor     Doctor     @relation(fields: [doctorId], references: [id])
-  department Department @relation(fields: [departmentId], references: [id])
-  createdBy  User       @relation("AppointmentCreator", fields: [createdById], references: [id])
+  patient       Patient        @relation(fields: [patientId], references: [id])
+  doctor        Doctor         @relation(fields: [doctorId], references: [id])
+  department    Department     @relation(fields: [departmentId], references: [id])
+  createdBy     User           @relation("AppointmentCreator", fields: [createdById], references: [id])
   medicalRecord MedicalRecord?
 
   @@index([scheduledAt, status])
@@ -268,30 +269,30 @@ model Admission {
   dischargedAt      DateTime?
   createdAt         DateTime        @default(now())
 
-  patient          Patient    @relation(fields: [patientId], references: [id])
-  department       Department @relation(fields: [departmentId], references: [id])
-  attendingDoctor  Doctor?    @relation(fields: [attendingDoctorId], references: [id])
-  medicalRecords   MedicalRecord[]
-  invoices         Invoice[]
+  patient         Patient         @relation(fields: [patientId], references: [id])
+  department      Department      @relation(fields: [departmentId], references: [id])
+  attendingDoctor Doctor?         @relation(fields: [attendingDoctorId], references: [id])
+  medicalRecords  MedicalRecord[]
+  invoices        Invoice[]
 }
 
 model MedicalRecord {
-  id             String   @id @default(uuid()) @db.Uuid
-  patientId      String   @db.Uuid
-  doctorId       String   @db.Uuid
-  appointmentId  String?  @unique @db.Uuid
-  admissionId    String?  @db.Uuid
-  diagnosis      String
-  treatmentPlan  String?
-  notes          String?
-  recordedAt     DateTime @default(now())
+  id            String   @id @default(uuid()) @db.Uuid
+  patientId     String   @db.Uuid
+  doctorId      String   @db.Uuid
+  appointmentId String?  @unique @db.Uuid
+  admissionId   String?  @db.Uuid
+  diagnosis     String
+  treatmentPlan String?
+  notes         String?
+  recordedAt    DateTime @default(now())
 
-  patient      Patient      @relation(fields: [patientId], references: [id])
-  doctor       Doctor       @relation(fields: [doctorId], references: [id])
-  appointment  Appointment? @relation(fields: [appointmentId], references: [id])
-  admission    Admission?   @relation(fields: [admissionId], references: [id])
+  patient       Patient        @relation(fields: [patientId], references: [id])
+  doctor        Doctor         @relation(fields: [doctorId], references: [id])
+  appointment   Appointment?   @relation(fields: [appointmentId], references: [id])
+  admission     Admission?     @relation(fields: [admissionId], references: [id])
   prescriptions Prescription[]
-  labOrders    LabOrder[]
+  labOrders     LabOrder[]
 
   @@index([patientId, recordedAt])
 }
@@ -311,73 +312,73 @@ model PatientDocument {
 }
 
 model LabTest {
-  id          String   @id @default(uuid()) @db.Uuid
-  code        String   @unique
+  id          String  @id @default(uuid()) @db.Uuid
+  code        String  @unique
   name        String
   description String?
-  price       Decimal  @default(0) @db.Decimal(12, 2)
+  price       Decimal @default(0) @db.Decimal(12, 2)
   unit        String?
-  isActive    Boolean  @default(true)
+  isActive    Boolean @default(true)
 
   orderItems LabOrderItem[]
 }
 
 model LabOrder {
-  id                 String         @id @default(uuid()) @db.Uuid
-  patientId          String         @db.Uuid
-  requestedByDoctorId String        @db.Uuid
-  medicalRecordId    String?        @db.Uuid
-  status             LabOrderStatus @default(REQUESTED)
-  requestedAt        DateTime       @default(now())
+  id                  String         @id @default(uuid()) @db.Uuid
+  patientId           String         @db.Uuid
+  requestedByDoctorId String         @db.Uuid
+  medicalRecordId     String?        @db.Uuid
+  status              LabOrderStatus @default(REQUESTED)
+  requestedAt         DateTime       @default(now())
 
-  patient         Patient       @relation(fields: [patientId], references: [id])
-  requestedBy     Doctor        @relation(fields: [requestedByDoctorId], references: [id])
-  medicalRecord   MedicalRecord? @relation(fields: [medicalRecordId], references: [id])
-  items           LabOrderItem[]
+  patient       Patient        @relation(fields: [patientId], references: [id])
+  requestedBy   Doctor         @relation(fields: [requestedByDoctorId], references: [id])
+  medicalRecord MedicalRecord? @relation(fields: [medicalRecordId], references: [id])
+  items         LabOrderItem[]
 }
 
 model LabOrderItem {
-  id               String         @id @default(uuid()) @db.Uuid
-  labOrderId       String         @db.Uuid
-  labTestId        String         @db.Uuid
-  status           LabOrderStatus @default(REQUESTED)
+  id                String         @id @default(uuid()) @db.Uuid
+  labOrderId        String         @db.Uuid
+  labTestId         String         @db.Uuid
+  status            LabOrderStatus @default(REQUESTED)
   sampleCollectedAt DateTime?
-  resultValue      String?
-  resultUnit       String?
-  referenceRange   String?
-  resultNotes      String?
-  resultEnteredById String?       @db.Uuid
-  resultEnteredAt  DateTime?
+  resultValue       String?
+  resultUnit        String?
+  referenceRange    String?
+  resultNotes       String?
+  resultEnteredById String?        @db.Uuid
+  resultEnteredAt   DateTime?
 
-  labOrder      LabOrder @relation(fields: [labOrderId], references: [id], onDelete: Cascade)
-  labTest       LabTest  @relation(fields: [labTestId], references: [id])
-  resultEnteredBy User?  @relation("LabResultEntry", fields: [resultEnteredById], references: [id])
+  labOrder        LabOrder @relation(fields: [labOrderId], references: [id], onDelete: Cascade)
+  labTest         LabTest  @relation(fields: [labTestId], references: [id])
+  resultEnteredBy User?    @relation("LabResultEntry", fields: [resultEnteredById], references: [id])
 }
 
 model Medicine {
-  id          String   @id @default(uuid()) @db.Uuid
-  code        String   @unique
-  name        String
-  genericName String?
-  unit        String
-  reorderLevel Int     @default(0)
-  isActive    Boolean  @default(true)
-  createdAt   DateTime @default(now())
+  id           String   @id @default(uuid()) @db.Uuid
+  code         String   @unique
+  name         String
+  genericName  String?
+  unit         String
+  reorderLevel Int      @default(0)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
 
-  batches          MedicineBatch[]
+  batches           MedicineBatch[]
   prescriptionItems PrescriptionItem[]
 }
 
 model MedicineBatch {
-  id               String   @id @default(uuid()) @db.Uuid
-  medicineId       String   @db.Uuid
-  batchNumber      String
-  expiryDate       DateTime
-  quantityReceived Int
+  id                String   @id @default(uuid()) @db.Uuid
+  medicineId        String   @db.Uuid
+  batchNumber       String
+  expiryDate        DateTime
+  quantityReceived  Int
   quantityAvailable Int
-  purchasePrice    Decimal  @db.Decimal(12, 2)
-  sellingPrice     Decimal  @db.Decimal(12, 2)
-  receivedAt       DateTime @default(now())
+  purchasePrice     Decimal  @db.Decimal(12, 2)
+  sellingPrice      Decimal  @db.Decimal(12, 2)
+  receivedAt        DateTime @default(now())
 
   medicine Medicine @relation(fields: [medicineId], references: [id])
 
@@ -393,22 +394,22 @@ model Prescription {
   status          PrescriptionStatus @default(ISSUED)
   issuedAt        DateTime           @default(now())
 
-  patient       Patient       @relation(fields: [patientId], references: [id])
-  doctor        Doctor        @relation(fields: [doctorId], references: [id])
-  medicalRecord MedicalRecord? @relation(fields: [medicalRecordId], references: [id])
+  patient       Patient            @relation(fields: [patientId], references: [id])
+  doctor        Doctor             @relation(fields: [doctorId], references: [id])
+  medicalRecord MedicalRecord?     @relation(fields: [medicalRecordId], references: [id])
   items         PrescriptionItem[]
 }
 
 model PrescriptionItem {
-  id                 String   @id @default(uuid()) @db.Uuid
-  prescriptionId     String   @db.Uuid
-  medicineId         String   @db.Uuid
-  dosage             String
-  frequency          String
-  duration           String?
-  quantity           Int
-  dispensedQuantity  Int      @default(0)
-  instructions       String?
+  id                String  @id @default(uuid()) @db.Uuid
+  prescriptionId    String  @db.Uuid
+  medicineId        String  @db.Uuid
+  dosage            String
+  frequency         String
+  duration          String?
+  quantity          Int
+  dispensedQuantity Int     @default(0)
+  instructions      String?
 
   prescription Prescription @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
   medicine     Medicine     @relation(fields: [medicineId], references: [id])
@@ -428,8 +429,8 @@ model Invoice {
   dueAt       DateTime?
   createdAt   DateTime      @default(now())
 
-  patient   Patient    @relation(fields: [patientId], references: [id])
-  admission Admission? @relation(fields: [admissionId], references: [id])
+  patient   Patient       @relation(fields: [patientId], references: [id])
+  admission Admission?    @relation(fields: [admissionId], references: [id])
   items     InvoiceItem[]
   payments  Payment[]
 }
@@ -505,12 +506,12 @@ model AuditLog {
 }
 
 model RefreshToken {
-  id        String   @id @default(uuid()) @db.Uuid
-  userId    String   @db.Uuid
-  tokenHash String   @unique
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
   expiresAt DateTime
   revokedAt DateTime?
-  createdAt DateTime @default(now())
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 

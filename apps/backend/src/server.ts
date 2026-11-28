@@ -838,6 +838,167 @@ async function managementAudit(
   });
 }
 
+const appointmentCreateSchema = z.object({
+  patientId: z.string().uuid(),
+  doctorId: z.string().uuid(),
+  departmentId: z.string().uuid(),
+  scheduledAt: z.string().datetime(),
+  durationMinutes: z.coerce.number().int().min(10).max(240).default(30),
+  reason: z.string().trim().max(500).optional().nullable(),
+  notes: z.string().trim().max(2000).optional().nullable(),
+});
+
+const appointmentUpdateSchema = appointmentCreateSchema.partial();
+
+const appointmentStatusSchema = z.object({
+  status: z.enum([
+    "SCHEDULED",
+    "CHECKED_IN",
+    "IN_PROGRESS",
+    "COMPLETED",
+    "CANCELLED",
+    "NO_SHOW",
+  ]),
+});
+
+function appointmentPermission(mode: "read" | "write") {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const permissions = (req as AuthRequest).auth?.permissions ?? [];
+
+    const allowed = mode === "read"
+      ? ["appointments.read", "appointments.manage", "appointments.update"]
+      : ["appointments.manage", "appointments.update"];
+
+    if (!allowed.some((permission) => permissions.includes(permission))) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+const appointmentInclude = {
+  patient: {
+    select: {
+      id: true,
+      patientNo: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+    },
+  },
+  doctor: {
+    include: {
+      employee: {
+        select: {
+          firstName: true,
+          lastName: true,
+          employeeNo: true,
+          status: true,
+        },
+      },
+    },
+  },
+  department: {
+    select: {
+      id: true,
+      code: true,
+      name: true,
+    },
+  },
+};
+
+async function validateAppointmentResources(
+  patientId: string,
+  doctorId: string,
+  departmentId: string,
+) {
+  const [patient, doctor, department] = await Promise.all([
+    prisma.patient.findUnique({ where: { id: patientId } }),
+    prisma.doctor.findUnique({
+      where: { id: doctorId },
+      include: { employee: true },
+    }),
+    prisma.department.findUnique({ where: { id: departmentId } }),
+  ]);
+
+  if (!patient || patient.status !== "ACTIVE") {
+    return "The selected patient does not exist or is inactive.";
+  }
+
+  if (!doctor || doctor.employee.status !== "ACTIVE") {
+    return "The selected doctor does not exist or is inactive.";
+  }
+
+  if (doctor.departmentId !== departmentId) {
+    return "The selected doctor does not belong to this department.";
+  }
+
+  if (!department) {
+    return "The selected department does not exist.";
+  }
+
+  return null;
+}
+
+async function findAppointmentConflict(
+  doctorId: string,
+  patientId: string,
+  scheduledAt: Date,
+  durationMinutes: number,
+  excludeId?: string,
+) {
+  const candidateEnd = new Date(
+    scheduledAt.getTime() + durationMinutes * 60_000,
+  );
+
+  const earliestPossibleStart = new Date(
+    scheduledAt.getTime() - 240 * 60_000,
+  );
+
+  const existing = await prisma.appointment.findMany({
+    where: {
+      status: { notIn: ["CANCELLED", "COMPLETED", "NO_SHOW"] },
+      scheduledAt: {
+        gte: earliestPossibleStart,
+        lt: candidateEnd,
+      },
+      ...(excludeId ? { id: { not: excludeId } } : {}),
+      OR: [{ doctorId }, { patientId }],
+    },
+    select: {
+      id: true,
+      doctorId: true,
+      patientId: true,
+      scheduledAt: true,
+      durationMinutes: true,
+    },
+  });
+
+  for (const item of existing) {
+    const existingEnd = new Date(
+      item.scheduledAt.getTime() + item.durationMinutes * 60_000,
+    );
+
+    const overlaps =
+      scheduledAt < existingEnd && candidateEnd > item.scheduledAt;
+
+    if (overlaps && item.doctorId === doctorId) {
+      return "This doctor already has an appointment during the selected time.";
+    }
+
+    if (overlaps && item.patientId === patientId) {
+      return "This patient already has an appointment during the selected time.";
+    }
+  }
+
+  return null;
+}
+
 // List and search departments
 app.get(
   "/api/departments",
@@ -1315,7 +1476,528 @@ app.patch(
     }
   },
 );
+// ============================================
+// APPOINTMENT MANAGEMENT API
+// ============================================
 
+// List and search appointments
+app.get(
+  "/api/appointments",
+  authenticate,
+  appointmentPermission("read"),
+  async (req, res) => {
+    try {
+      const search = String(req.query.search ?? "").trim();
+      const status = String(req.query.status ?? "").trim();
+      const doctorId = String(req.query.doctorId ?? "").trim();
+      const patientId = String(req.query.patientId ?? "").trim();
+      const from = String(req.query.from ?? "").trim();
+      const to = String(req.query.to ?? "").trim();
+
+      const validStatuses = [
+        "SCHEDULED",
+        "CHECKED_IN",
+        "IN_PROGRESS",
+        "COMPLETED",
+        "CANCELLED",
+        "NO_SHOW",
+      ] as const;
+
+      if (status && !validStatuses.includes(status as typeof validStatuses[number])) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid appointment status.",
+        });
+        return;
+      }
+
+      const dateFilter: { gte?: Date; lte?: Date } = {};
+
+      if (from) {
+        const fromDate = new Date(from);
+        if (Number.isNaN(fromDate.getTime())) {
+          res.status(400).json({
+            success: false,
+            message: "Invalid start date filter.",
+          });
+          return;
+        }
+        dateFilter.gte = fromDate;
+      }
+
+      if (to) {
+        const toDate = new Date(to);
+        if (Number.isNaN(toDate.getTime())) {
+          res.status(400).json({
+            success: false,
+            message: "Invalid end date filter.",
+          });
+          return;
+        }
+        dateFilter.lte = toDate;
+      }
+
+      if (
+        dateFilter.gte &&
+        dateFilter.lte &&
+        dateFilter.gte > dateFilter.lte
+      ) {
+        res.status(400).json({
+          success: false,
+          message: "The start date must be before the end date.",
+        });
+        return;
+      }
+
+      const appointments = await prisma.appointment.findMany({
+        where: {
+          ...(status ? { status: status as typeof validStatuses[number] } : {}),
+          ...(doctorId ? { doctorId } : {}),
+          ...(patientId ? { patientId } : {}),
+          ...(Object.keys(dateFilter).length
+            ? { scheduledAt: dateFilter }
+            : {}),
+          ...(search
+            ? {
+              OR: [
+                {
+                  patient: {
+                    is: {
+                      firstName: { contains: search, mode: "insensitive" },
+                    },
+                  },
+                },
+                {
+                  patient: {
+                    is: {
+                      lastName: { contains: search, mode: "insensitive" },
+                    },
+                  },
+                },
+                {
+                  patient: {
+                    is: {
+                      patientNo: { contains: search, mode: "insensitive" },
+                    },
+                  },
+                },
+                {
+                  doctor: {
+                    is: {
+                      employee: {
+                        is: {
+                          firstName: { contains: search, mode: "insensitive" },
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  doctor: {
+                    is: {
+                      employee: {
+                        is: {
+                          lastName: { contains: search, mode: "insensitive" },
+                        },
+                      },
+                    },
+                  },
+                },
+                {
+                  department: {
+                    is: {
+                      name: { contains: search, mode: "insensitive" },
+                    },
+                  },
+                },
+              ],
+            }
+            : {}),
+        },
+        include: appointmentInclude,
+        orderBy: { scheduledAt: "asc" },
+        take: 200,
+      });
+
+      res.json({
+        success: true,
+        data: appointments,
+      });
+    } catch (error) {
+      console.error("Appointment listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve appointments.",
+      });
+    }
+  },
+);
+
+// Retrieve one appointment
+app.get(
+  "/api/appointments/:id",
+  authenticate,
+  appointmentPermission("read"),
+  async (req, res) => {
+    const appointmentId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    if (!appointmentId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid appointment identifier.",
+      });
+      return;
+    }
+
+    try {
+      const appointment = await prisma.appointment.findUnique({
+        where: { id: appointmentId },
+        include: appointmentInclude,
+      });
+
+      if (!appointment) {
+        res.status(404).json({
+          success: false,
+          message: "Appointment not found.",
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: appointment,
+      });
+    } catch (error) {
+      console.error("Appointment retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve appointment.",
+      });
+    }
+  },
+);
+
+// Create appointment
+app.post(
+  "/api/appointments",
+  authenticate,
+  requirePermission("appointments.manage"),
+  async (req, res) => {
+    const parsed = appointmentCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please provide valid appointment details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+      const scheduledAt = new Date(data.scheduledAt);
+
+      if (scheduledAt <= new Date()) {
+        res.status(400).json({
+          success: false,
+          message: "Appointments must be scheduled for a future date and time.",
+        });
+        return;
+      }
+
+      const resourceError = await validateAppointmentResources(
+        data.patientId,
+        data.doctorId,
+        data.departmentId,
+      );
+
+      if (resourceError) {
+        res.status(400).json({
+          success: false,
+          message: resourceError,
+        });
+        return;
+      }
+
+      const conflict = await findAppointmentConflict(
+        data.doctorId,
+        data.patientId,
+        scheduledAt,
+        data.durationMinutes,
+      );
+
+      if (conflict) {
+        res.status(409).json({
+          success: false,
+          message: conflict,
+        });
+        return;
+      }
+
+      const auth = (req as AuthRequest).auth;
+
+      if (!auth?.userId) {
+        res.status(401).json({
+          success: false,
+          message: "Authentication is required.",
+        });
+        return;
+      }
+
+      const appointment = await prisma.appointment.create({
+        data: {
+          patientId: data.patientId,
+          doctorId: data.doctorId,
+          departmentId: data.departmentId,
+          createdById: auth.userId,
+          scheduledAt,
+          durationMinutes: data.durationMinutes,
+          reason: data.reason || null,
+          notes: data.notes || null,
+        },
+        include: appointmentInclude,
+      });
+
+      await managementAudit(
+        "APPOINTMENT_CREATED",
+        req,
+        "APPOINTMENT",
+        appointment.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Appointment scheduled successfully.",
+        data: appointment,
+      });
+    } catch (error) {
+      console.error("Appointment creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to schedule appointment.",
+      });
+    }
+  },
+);
+
+// Update or reschedule appointment
+app.patch(
+  "/api/appointments/:id",
+  authenticate,
+  appointmentPermission("write"),
+  async (req, res) => {
+    const appointmentId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    const parsed = appointmentUpdateSchema.safeParse(req.body);
+
+    if (
+      !appointmentId ||
+      !parsed.success ||
+      Object.keys(parsed.success ? parsed.data : {}).length === 0
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid appointment details to update.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const existing = await prisma.appointment.findUnique({
+        where: { id: appointmentId },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Appointment not found.",
+        });
+        return;
+      }
+
+      if (existing.status !== "SCHEDULED") {
+        res.status(400).json({
+          success: false,
+          message: "Only scheduled appointments can be edited or rescheduled.",
+        });
+        return;
+      }
+
+      const data = parsed.data;
+
+      const patientId = data.patientId ?? existing.patientId;
+      const doctorId = data.doctorId ?? existing.doctorId;
+      const departmentId = data.departmentId ?? existing.departmentId;
+      const scheduledAt = data.scheduledAt
+        ? new Date(data.scheduledAt)
+        : existing.scheduledAt;
+      const durationMinutes =
+        data.durationMinutes ?? existing.durationMinutes;
+
+      if (scheduledAt <= new Date()) {
+        res.status(400).json({
+          success: false,
+          message: "Appointments must be scheduled for a future date and time.",
+        });
+        return;
+      }
+
+      const resourceError = await validateAppointmentResources(
+        patientId,
+        doctorId,
+        departmentId,
+      );
+
+      if (resourceError) {
+        res.status(400).json({
+          success: false,
+          message: resourceError,
+        });
+        return;
+      }
+
+      const conflict = await findAppointmentConflict(
+        doctorId,
+        patientId,
+        scheduledAt,
+        durationMinutes,
+        appointmentId,
+      );
+
+      if (conflict) {
+        res.status(409).json({
+          success: false,
+          message: conflict,
+        });
+        return;
+      }
+
+      const appointment = await prisma.appointment.update({
+        where: { id: appointmentId },
+        data: {
+          patientId,
+          doctorId,
+          departmentId,
+          scheduledAt,
+          durationMinutes,
+          ...(data.reason !== undefined
+            ? { reason: data.reason || null }
+            : {}),
+          ...(data.notes !== undefined
+            ? { notes: data.notes || null }
+            : {}),
+        },
+        include: appointmentInclude,
+      });
+
+      await managementAudit(
+        "APPOINTMENT_UPDATED",
+        req,
+        "APPOINTMENT",
+        appointment.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Appointment updated successfully.",
+        data: appointment,
+      });
+    } catch (error) {
+      console.error("Appointment update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update appointment.",
+      });
+    }
+  },
+);
+
+// Update appointment status
+app.patch(
+  "/api/appointments/:id/status",
+  authenticate,
+  appointmentPermission("write"),
+  async (req, res) => {
+    const appointmentId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    const parsed = appointmentStatusSchema.safeParse(req.body);
+
+    if (!appointmentId || !parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Provide a valid appointment status.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const existing = await prisma.appointment.findUnique({
+        where: { id: appointmentId },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Appointment not found.",
+        });
+        return;
+      }
+
+      const transitions: Record<string, string[]> = {
+        SCHEDULED: ["CHECKED_IN", "CANCELLED", "NO_SHOW"],
+        CHECKED_IN: ["IN_PROGRESS", "CANCELLED"],
+        IN_PROGRESS: ["COMPLETED"],
+        COMPLETED: [],
+        CANCELLED: [],
+        NO_SHOW: [],
+      };
+
+      const allowedNextStatuses = transitions[existing.status] ?? [];
+
+      if (!allowedNextStatuses.includes(parsed.data.status)) {
+        res.status(400).json({
+          success: false,
+          message: `Cannot change appointment status from ${existing.status} to ${parsed.data.status}.`,
+        });
+        return;
+      }
+
+      const appointment = await prisma.appointment.update({
+        where: { id: appointmentId },
+        data: { status: parsed.data.status },
+        include: appointmentInclude,
+      });
+
+      await managementAudit(
+        "APPOINTMENT_STATUS_UPDATED",
+        req,
+        "APPOINTMENT",
+        appointment.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Appointment status updated successfully.",
+        data: appointment,
+      });
+    } catch (error) {
+      console.error("Appointment status update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update appointment status.",
+      });
+    }
+  },
+);
 app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({
     success: false,

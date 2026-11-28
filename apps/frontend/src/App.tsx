@@ -1,6 +1,7 @@
 import PatientsPage from "./PatientsPage";
 import DepartmentsDoctorsPage from "./DepartmentsDoctorsPage";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import AppointmentsPage from "./AppointmentsPage";
 import axios from "axios";
 import {
   Activity,
@@ -292,7 +293,10 @@ function Dashboard({
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const permissions = useMemo(() => getPermissions(user), [user]);
   const visibleNavigation = navigation.filter((item) =>
-    permissions.includes(item.permission),
+    item.label === "Appointments"
+      ? ["appointments.read", "appointments.manage", "appointments.update"]
+        .some((permission) => permissions.includes(permission))
+      : permissions.includes(item.permission),
   );
 
   const displayName = user.name || user.username || "Staff member";
@@ -408,6 +412,8 @@ function Dashboard({
             <PatientsPage token={token} permissions={permissions} />
           ) : activePage === "Departments" || activePage === "Doctors" ? (
             <DepartmentsDoctorsPage token={token} permissions={permissions} />
+          ) : activePage === "Appointments" ? (
+            <AppointmentsPage token={token} permissions={permissions} />
           ) : (
             <section className="module-placeholder">
               <div className="module-placeholder-icon">
