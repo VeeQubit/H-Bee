@@ -1,9 +1,11 @@
-﻿import MedicalRecordsPage from "./MedicalRecordsPage";
+import MedicalRecordsPage from "./MedicalRecordsPage";
 import PatientsPage from "./PatientsPage";
 import DepartmentsDoctorsPage from "./DepartmentsDoctorsPage";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AppointmentsPage from "./AppointmentsPage";
 import AdmissionsPage from "./AdmissionsPage";
+import LaboratoryPage from "./LaboratoryPage";
+import PharmacyPage from "./PharmacyPage";
 import axios from "axios";
 import {
   Activity,
@@ -296,16 +298,22 @@ function Dashboard({
   const [activePage, setActivePage] = useState("Overview");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const permissions = useMemo(() => getPermissions(user), [user]);
+
   const visibleNavigation = navigation.filter((item) =>
     item.label === "Admissions"
       ? ["admissions.read", "admissions.manage", "admissions.create", "admissions.update"]
-          .some((permission) => permissions.includes(permission))
+        .some((permission) => permissions.includes(permission))
       : item.label === "Appointments"
         ? ["appointments.read", "appointments.manage", "appointments.update"]
+          .some((permission) => permissions.includes(permission))
+        : item.label === "Laboratory"
+          ? ["laboratory.read", "laboratory.manage"]
             .some((permission) => permissions.includes(permission))
-        : permissions.includes(item.permission),
+          : item.label === "Pharmacy"
+            ? ["pharmacy.read", "pharmacy.manage"]
+              .some((permission) => permissions.includes(permission))
+            : permissions.includes(item.permission),
   );
-
   const displayName = user.name || user.username || "Staff member";
   const roleNames = getRoleNames(user);
 
@@ -423,6 +431,19 @@ function Dashboard({
             <AppointmentsPage token={token} permissions={permissions} />
           ) : activePage === "Admissions" ? (
             <AdmissionsPage token={token} permissions={permissions} />
+          ) : activePage === "Laboratory" ? (
+              <LaboratoryPage
+              token={token}
+              permissions={permissions}
+              roles={user.roles ?? []}
+            />
+          ) : activePage === "Pharmacy" ? (
+              <PharmacyPage
+              token={token}
+              permissions={permissions}
+            />
+
+
           ) : activePage === "Medical records" ? (
             <MedicalRecordsPage
               token={token}

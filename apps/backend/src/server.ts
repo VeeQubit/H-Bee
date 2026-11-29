@@ -3052,6 +3052,1426 @@ app.post(
 
 // ================= END EMR API ROUTES =================
 
+
+// ==========================================
+// LABORATORY MANAGEMENT
+// ==========================================
+
+function laboratoryPermission(mode: "read" | "create" | "update" | "manage" | "results") {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const permissions = (req as AuthRequest).auth?.permissions ?? [];
+
+    const allowed: Record<typeof mode, string[]> = {
+      read: ["laboratory.read", "laboratory.manage"],
+      create: ["laboratory.create", "laboratory.manage"],
+      update: ["laboratory.update", "laboratory.manage"],
+      manage: ["laboratory.manage"],
+      results: ["laboratory.results.enter", "laboratory.manage"],
+    };
+
+    if (!allowed[mode].some((permission) => permissions.includes(permission))) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+// ==========================================
+// PHARMACY MANAGEMENT
+// ==========================================
+
+function pharmacyPermission(mode: "read" | "manage" | "dispense") {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const permissions = (req as AuthRequest).auth?.permissions ?? [];
+
+    const allowed: Record<typeof mode, string[]> = {
+      read: ["pharmacy.read", "pharmacy.manage"],
+      manage: ["pharmacy.manage"],
+      dispense: ["prescriptions.dispense", "pharmacy.manage"],
+    };
+
+    if (!allowed[mode].some((permission) => permissions.includes(permission))) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+function prescriptionPermission(mode: "read" | "dispense") {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const permissions = (req as AuthRequest).auth?.permissions ?? [];
+
+    const allowed: Record<typeof mode, string[]> = {
+      read: [
+        "prescriptions.read",
+        "prescriptions.dispense",
+        "pharmacy.manage",
+      ],
+      dispense: [
+        "prescriptions.dispense",
+        "pharmacy.manage",
+      ],
+    };
+
+    if (!allowed[mode].some((permission) => permissions.includes(permission))) {
+      res.status(403).json({
+        success: false,
+        message: "You do not have permission to perform this action.",
+      });
+      return;
+    }
+
+    next();
+  };
+}
+
+const medicineCreateSchema = z.object({
+  code: z.string().trim().min(2).max(40),
+  name: z.string().trim().min(2).max(150),
+  genericName: z.string().trim().max(150).optional().nullable(),
+  unit: z.string().trim().min(1).max(40),
+  reorderLevel: z.number().int().min(0).max(1000000).default(0),
+});
+
+const medicineUpdateSchema = medicineCreateSchema.partial().extend({
+  isActive: z.boolean().optional(),
+});
+
+const medicineBatchCreateSchema = z.object({
+  batchNumber: z.string().trim().min(1).max(80),
+  expiryDate: z.coerce.date(),
+  quantityReceived: z.number().int().positive().max(10000000),
+  purchasePrice: z.number().min(0).max(100000000),
+  sellingPrice: z.number().min(0).max(100000000),
+});
+
+const labTestCreateSchema = z.object({
+  code: z.string().trim().min(2).max(30),
+  name: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(500).optional().nullable(),
+  price: z.number().min(0).max(10000000),
+  unit: z.string().trim().max(30).optional().nullable(),
+});
+
+const labTestUpdateSchema = labTestCreateSchema.partial().extend({
+  isActive: z.boolean().optional(),
+});
+
+const labOrderCreateSchema = z.object({
+  patientId: z.string().uuid(),
+  medicalRecordId: z.string().uuid().optional().nullable(),
+  testIds: z.array(z.string().uuid()).min(1).max(30),
+});
+
+const labResultSchema = z.object({
+  resultValue: z.string().trim().min(1).max(500),
+  resultUnit: z.string().trim().max(50).optional().nullable(),
+  referenceRange: z.string().trim().max(100).optional().nullable(),
+  resultNotes: z.string().trim().max(1000).optional().nullable(),
+});
+
+const laboratoryOrderInclude = {
+  patient: {
+    select: {
+      id: true,
+      patientNo: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+    },
+  },
+  requestedBy: {
+    include: {
+      employee: {
+        select: {
+          firstName: true,
+          lastName: true,
+          employeeNo: true,
+        },
+      },
+    },
+  },
+  medicalRecord: {
+    select: {
+      id: true,
+      diagnosis: true,
+      recordedAt: true,
+    },
+  },
+  items: {
+    include: {
+      labTest: true,
+      resultEnteredBy: {
+        select: {
+          id: true,
+          username: true,
+        },
+      },
+    },
+  },
+};
+
+// Recalculate the parent order status from its test items.
+async function refreshLaboratoryOrderStatus(orderId: string) {
+  const items = await prisma.labOrderItem.findMany({
+    where: { labOrderId: orderId },
+    select: { status: true },
+  });
+
+  if (items.length === 0) return;
+
+  const statuses = items.map((item) => item.status);
+
+  let status: "REQUESTED" | "SAMPLE_COLLECTED" | "PROCESSING" | "COMPLETED";
+
+  if (statuses.every((value) => value === "COMPLETED")) {
+    status = "COMPLETED";
+  } else if (statuses.every((value) => value === "REQUESTED")) {
+    status = "REQUESTED";
+  } else if (statuses.every((value) => value === "REQUESTED" || value === "SAMPLE_COLLECTED")) {
+    status = "SAMPLE_COLLECTED";
+  } else {
+    status = "PROCESSING";
+  }
+
+  await prisma.labOrder.update({
+    where: { id: orderId },
+    data: { status },
+  });
+}
+
+// ------------------------------
+// TEST CATALOGUE
+// ------------------------------
+
+app.get(
+  "/api/laboratory/tests",
+  authenticate,
+  laboratoryPermission("read"),
+  async (_req, res) => {
+    try {
+      const tests = await prisma.labTest.findMany({
+        orderBy: { name: "asc" },
+      });
+
+      res.json({
+        success: true,
+        data: tests,
+      });
+    } catch (error) {
+      console.error("Laboratory test retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve laboratory tests.",
+      });
+    }
+  },
+);
+
+app.post(
+  "/api/laboratory/tests",
+  authenticate,
+  laboratoryPermission("manage"),
+  async (req, res) => {
+    const parsed = labTestCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid laboratory test details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const test = await prisma.labTest.create({
+        data: {
+          ...parsed.data,
+          description: parsed.data.description || null,
+          unit: parsed.data.unit || null,
+        },
+      });
+
+      await managementAudit(
+        "LAB_TEST_CREATED",
+        req,
+        "LAB_TEST",
+        test.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Laboratory test created successfully.",
+        data: test,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "A laboratory test with this code already exists.",
+        });
+        return;
+      }
+
+      console.error("Laboratory test creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create laboratory test.",
+      });
+    }
+  },
+);
+
+app.patch(
+  "/api/laboratory/tests/:id",
+  authenticate,
+  laboratoryPermission("manage"),
+  async (req, res) => {
+    const parsed = labTestUpdateSchema.safeParse(req.body);
+    const testId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+
+    if (!parsed.success || !testId || Object.keys(parsed.data ?? {}).length === 0) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid laboratory test details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const test = await prisma.labTest.update({
+        where: { id: testId },
+        data: {
+          ...parsed.data,
+          ...(parsed.data.description !== undefined
+            ? { description: parsed.data.description || null }
+            : {}),
+          ...(parsed.data.unit !== undefined
+            ? { unit: parsed.data.unit || null }
+            : {}),
+        },
+      });
+
+      await managementAudit(
+        "LAB_TEST_UPDATED",
+        req,
+        "LAB_TEST",
+        test.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Laboratory test updated successfully.",
+        data: test,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2025"
+      ) {
+        res.status(404).json({
+          success: false,
+          message: "Laboratory test not found.",
+        });
+        return;
+      }
+
+      console.error("Laboratory test update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update laboratory test.",
+      });
+    }
+  },
+);
+
+// ------------------------------
+// LABORATORY ORDERS
+// ------------------------------
+
+app.get(
+  "/api/laboratory/orders",
+  authenticate,
+  laboratoryPermission("read"),
+  async (_req, res) => {
+    try {
+      const orders = await prisma.labOrder.findMany({
+        include: laboratoryOrderInclude,
+        orderBy: { requestedAt: "desc" },
+      });
+
+      res.json({
+        success: true,
+        data: orders,
+      });
+    } catch (error) {
+      console.error("Laboratory order retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve laboratory orders.",
+      });
+    }
+  },
+);
+
+// Doctors create requests using their authenticated Doctor profile.
+app.post(
+  "/api/laboratory/orders",
+  authenticate,
+  laboratoryPermission("create"),
+  async (req, res) => {
+    const parsed = labOrderCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid laboratory order details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const auth = (req as AuthRequest).auth!;
+
+      const employee = await prisma.employee.findUnique({
+        where: { userId: auth.userId },
+        include: { doctor: true },
+      });
+
+      if (!employee?.doctor) {
+        res.status(403).json({
+          success: false,
+          message: "Your account is not linked to a doctor profile.",
+        });
+        return;
+      }
+
+      const patient = await prisma.patient.findUnique({
+        where: { id: parsed.data.patientId },
+        select: { id: true, status: true },
+      });
+
+      if (!patient || patient.status !== "ACTIVE") {
+        res.status(404).json({
+          success: false,
+          message: "Active patient not found.",
+        });
+        return;
+      }
+
+      if (parsed.data.medicalRecordId) {
+        const record = await prisma.medicalRecord.findUnique({
+          where: { id: parsed.data.medicalRecordId },
+          select: { id: true, patientId: true },
+        });
+
+        if (!record || record.patientId !== parsed.data.patientId) {
+          res.status(400).json({
+            success: false,
+            message: "The medical record must belong to the selected patient.",
+          });
+          return;
+        }
+      }
+
+      const uniqueTestIds = [...new Set(parsed.data.testIds)];
+
+      if (uniqueTestIds.length !== parsed.data.testIds.length) {
+        res.status(400).json({
+          success: false,
+          message: "Duplicate laboratory tests are not allowed in one order.",
+        });
+        return;
+      }
+
+      const tests = await prisma.labTest.findMany({
+        where: {
+          id: { in: uniqueTestIds },
+          isActive: true,
+        },
+        select: { id: true },
+      });
+
+      if (tests.length !== uniqueTestIds.length) {
+        res.status(400).json({
+          success: false,
+          message: "One or more selected laboratory tests are unavailable.",
+        });
+        return;
+      }
+
+      const order = await prisma.labOrder.create({
+        data: {
+          patientId: parsed.data.patientId,
+          requestedByDoctorId: employee.doctor.id,
+          medicalRecordId: parsed.data.medicalRecordId || null,
+          items: {
+            create: uniqueTestIds.map((labTestId) => ({ labTestId })),
+          },
+        },
+        include: laboratoryOrderInclude,
+      });
+
+      await managementAudit(
+        "LAB_ORDER_CREATED",
+        req,
+        "LAB_ORDER",
+        order.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Laboratory order created successfully.",
+        data: order,
+      });
+    } catch (error) {
+      console.error("Laboratory order creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create laboratory order.",
+      });
+    }
+  },
+);
+
+// ------------------------------
+// SAMPLE COLLECTION
+// ------------------------------
+
+app.patch(
+  "/api/laboratory/orders/:orderId/items/:itemId/collect",
+  authenticate,
+  laboratoryPermission("update"),
+  async (req, res) => {
+    const orderId = Array.isArray(req.params.orderId)
+      ? req.params.orderId[0]
+      : req.params.orderId;
+
+    const itemId = Array.isArray(req.params.itemId)
+      ? req.params.itemId[0]
+      : req.params.itemId;
+
+    if (!orderId || !itemId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid laboratory order or item identifier.",
+      });
+      return;
+    }
+
+    try {
+      const item = await prisma.labOrderItem.findFirst({
+        where: { id: itemId, labOrderId: orderId },
+        select: { id: true, status: true },
+      });
+
+      if (!item) {
+        res.status(404).json({
+          success: false,
+          message: "Laboratory order item not found.",
+        });
+        return;
+      }
+
+      if (item.status !== "REQUESTED") {
+        res.status(400).json({
+          success: false,
+          message: "Only requested tests can be marked as sample collected.",
+        });
+        return;
+      }
+
+      await prisma.labOrderItem.update({
+        where: { id: itemId },
+        data: {
+          status: "SAMPLE_COLLECTED",
+          sampleCollectedAt: new Date(),
+        },
+      });
+
+      await refreshLaboratoryOrderStatus(orderId);
+
+      const order = await prisma.labOrder.findUnique({
+        where: { id: orderId },
+        include: laboratoryOrderInclude,
+      });
+
+      await managementAudit(
+        "LAB_SAMPLE_COLLECTED",
+        req,
+        "LAB_ORDER_ITEM",
+        itemId,
+      );
+
+      res.json({
+        success: true,
+        message: "Sample collection recorded successfully.",
+        data: order,
+      });
+    } catch (error) {
+      console.error("Laboratory sample collection failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to record sample collection.",
+      });
+    }
+  },
+);
+
+// ------------------------------
+// ENTER TEST RESULTS
+// ------------------------------
+
+app.patch(
+  "/api/laboratory/orders/:orderId/items/:itemId/result",
+  authenticate,
+  laboratoryPermission("results"),
+  async (req, res) => {
+    const parsed = labResultSchema.safeParse(req.body);
+
+    const orderId = Array.isArray(req.params.orderId)
+      ? req.params.orderId[0]
+      : req.params.orderId;
+
+    const itemId = Array.isArray(req.params.itemId)
+      ? req.params.itemId[0]
+      : req.params.itemId;
+
+    if (!parsed.success || !orderId || !itemId) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid laboratory result details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const item = await prisma.labOrderItem.findFirst({
+        where: { id: itemId, labOrderId: orderId },
+        select: { id: true, status: true },
+      });
+
+      if (!item) {
+        res.status(404).json({
+          success: false,
+          message: "Laboratory order item not found.",
+        });
+        return;
+      }
+
+      if (item.status !== "SAMPLE_COLLECTED" && item.status !== "PROCESSING") {
+        res.status(400).json({
+          success: false,
+          message: "A sample must be collected before entering its result.",
+        });
+        return;
+      }
+
+      const auth = (req as AuthRequest).auth!;
+
+      await prisma.labOrderItem.update({
+        where: { id: itemId },
+        data: {
+          ...parsed.data,
+          resultUnit: parsed.data.resultUnit || null,
+          referenceRange: parsed.data.referenceRange || null,
+          resultNotes: parsed.data.resultNotes || null,
+          status: "COMPLETED",
+          resultEnteredById: auth.userId,
+          resultEnteredAt: new Date(),
+        },
+      });
+
+      await refreshLaboratoryOrderStatus(orderId);
+
+      const order = await prisma.labOrder.findUnique({
+        where: { id: orderId },
+        include: laboratoryOrderInclude,
+      });
+
+      await managementAudit(
+        "LAB_RESULT_ENTERED",
+        req,
+        "LAB_ORDER_ITEM",
+        itemId,
+      );
+
+      res.json({
+        success: true,
+        message: "Laboratory result saved successfully.",
+        data: order,
+      });
+    } catch (error) {
+      console.error("Laboratory result entry failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to save laboratory result.",
+      });
+    }
+  },
+);
+
+// ================= END LABORATORY API ROUTES =================
+
+
+// ==========================================
+// PHARMACY API ROUTES
+// ==========================================
+
+const pharmacyMedicineInclude = {
+  batches: {
+    orderBy: { expiryDate: "asc" as const },
+  },
+};
+
+// GET /api/pharmacy/medicines
+app.get(
+  "/api/pharmacy/medicines",
+  authenticate,
+  pharmacyPermission("read"),
+  async (req, res) => {
+    try {
+      const search =
+        typeof req.query.search === "string"
+          ? req.query.search.trim()
+          : "";
+
+      const medicines = await prisma.medicine.findMany({
+        where: search
+          ? {
+              OR: [
+                { code: { contains: search, mode: "insensitive" } },
+                { name: { contains: search, mode: "insensitive" } },
+                {
+                  genericName: {
+                    contains: search,
+                    mode: "insensitive",
+                  },
+                },
+              ],
+            }
+          : {},
+        include: pharmacyMedicineInclude,
+        orderBy: { name: "asc" },
+      });
+
+      const data = medicines.map((medicine) => {
+        const totalStock = medicine.batches.reduce(
+          (sum, batch) => sum + batch.quantityAvailable,
+          0,
+        );
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        return {
+          ...medicine,
+          totalStock,
+          lowStock: totalStock <= medicine.reorderLevel,
+          expiredBatchCount: medicine.batches.filter(
+            (batch) => batch.expiryDate < today,
+          ).length,
+        };
+      });
+
+      res.json({
+        success: true,
+        data,
+      });
+    } catch (error) {
+      console.error("Medicine retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve medicines.",
+      });
+    }
+  },
+);
+
+// POST /api/pharmacy/medicines
+app.post(
+  "/api/pharmacy/medicines",
+  authenticate,
+  pharmacyPermission("manage"),
+  async (req, res) => {
+    const parsed = medicineCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid medicine details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const medicine = await prisma.medicine.create({
+        data: parsed.data,
+        include: pharmacyMedicineInclude,
+      });
+
+      await managementAudit(
+        "MEDICINE_CREATED",
+        req,
+        "MEDICINE",
+        medicine.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Medicine created successfully.",
+        data: medicine,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "A medicine with this code already exists.",
+        });
+        return;
+      }
+
+      console.error("Medicine creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create medicine.",
+      });
+    }
+  },
+);
+
+// PATCH /api/pharmacy/medicines/:id
+app.patch(
+  "/api/pharmacy/medicines/:id",
+  authenticate,
+  pharmacyPermission("manage"),
+  async (req, res) => {
+    const parsed = medicineUpdateSchema.safeParse(req.body);
+    const medicineId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    if (
+      !parsed.success ||
+      !medicineId ||
+      Object.keys(parsed.data ?? {}).length === 0
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid medicine details to update.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const medicine = await prisma.medicine.update({
+        where: { id: medicineId },
+        data: parsed.data,
+        include: pharmacyMedicineInclude,
+      });
+
+      await managementAudit(
+        "MEDICINE_UPDATED",
+        req,
+        "MEDICINE",
+        medicine.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Medicine updated successfully.",
+        data: medicine,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2025"
+      ) {
+        res.status(404).json({
+          success: false,
+          message: "Medicine not found.",
+        });
+        return;
+      }
+
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "A medicine with this code already exists.",
+        });
+        return;
+      }
+
+      console.error("Medicine update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update medicine.",
+      });
+    }
+  },
+);
+
+// GET /api/pharmacy/inventory
+app.get(
+  "/api/pharmacy/inventory",
+  authenticate,
+  pharmacyPermission("read"),
+  async (_req, res) => {
+    try {
+      const batches = await prisma.medicineBatch.findMany({
+        where: {
+          quantityAvailable: { gt: 0 },
+        },
+        include: {
+          medicine: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              genericName: true,
+              unit: true,
+              reorderLevel: true,
+              isActive: true,
+            },
+          },
+        },
+        orderBy: [
+          { expiryDate: "asc" },
+          { medicine: { name: "asc" } },
+        ],
+      });
+
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      res.json({
+        success: true,
+        data: {
+          batches,
+          summary: {
+            totalBatches: batches.length,
+            expiredBatches: batches.filter(
+              (batch) => batch.expiryDate < today,
+            ).length,
+            expiringWithin30Days: batches.filter((batch) => {
+              const limit = new Date(today);
+              limit.setDate(limit.getDate() + 30);
+
+              return (
+                batch.expiryDate >= today &&
+                batch.expiryDate <= limit
+              );
+            }).length,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Inventory retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve inventory.",
+      });
+    }
+  },
+);
+
+// POST /api/pharmacy/medicines/:id/batches
+app.post(
+  "/api/pharmacy/medicines/:id/batches",
+  authenticate,
+  pharmacyPermission("manage"),
+  async (req, res) => {
+    const parsed = medicineBatchCreateSchema.safeParse(req.body);
+    const medicineId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    if (!parsed.success || !medicineId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid stock batch details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const data = parsed.data;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    if (data.expiryDate < today) {
+      res.status(400).json({
+        success: false,
+        message: "Cannot receive a batch that has already expired.",
+      });
+      return;
+    }
+
+    try {
+      const medicine = await prisma.medicine.findUnique({
+        where: { id: medicineId },
+        select: { id: true, isActive: true },
+      });
+
+      if (!medicine) {
+        res.status(404).json({
+          success: false,
+          message: "Medicine not found.",
+        });
+        return;
+      }
+
+      if (!medicine.isActive) {
+        res.status(400).json({
+          success: false,
+          message: "Cannot receive stock for an inactive medicine.",
+        });
+        return;
+      }
+
+      const batch = await prisma.medicineBatch.create({
+        data: {
+          medicineId,
+          batchNumber: data.batchNumber,
+          expiryDate: data.expiryDate,
+          quantityReceived: data.quantityReceived,
+          quantityAvailable: data.quantityReceived,
+          purchasePrice: data.purchasePrice,
+          sellingPrice: data.sellingPrice,
+        },
+        include: {
+          medicine: {
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              unit: true,
+            },
+          },
+        },
+      });
+
+      await managementAudit(
+        "MEDICINE_STOCK_RECEIVED",
+        req,
+        "MEDICINE_BATCH",
+        batch.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Medicine stock received successfully.",
+        data: batch,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "This batch number already exists for the medicine.",
+        });
+        return;
+      }
+
+      console.error("Medicine stock receiving failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to receive medicine stock.",
+      });
+    }
+  },
+);
+
+
+// ==========================================
+// PHARMACY PRESCRIPTION API ROUTES
+// ==========================================
+
+// GET /api/pharmacy/prescriptions
+app.get(
+  "/api/pharmacy/prescriptions",
+  authenticate,
+  prescriptionPermission("read"),
+  async (_req, res) => {
+    try {
+      const prescriptions = await prisma.prescription.findMany({
+        include: {
+          patient: true,
+          doctor: true,
+          items: {
+            include: {
+              medicine: true,
+            },
+          },
+        },
+        orderBy: {
+          issuedAt: "desc",
+        },
+      });
+
+      res.json({
+        success: true,
+        data: prescriptions,
+      });
+    } catch (error) {
+      console.error("Prescription retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve prescriptions.",
+      });
+    }
+  },
+);
+
+// GET /api/pharmacy/prescriptions/:id
+app.get(
+  "/api/pharmacy/prescriptions/:id",
+  authenticate,
+  prescriptionPermission("read"),
+  async (req, res) => {
+    const prescriptionId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    try {
+      const prescription = await prisma.prescription.findUnique({
+        where: { id: prescriptionId },
+        include: {
+          patient: true,
+          doctor: true,
+          items: {
+            include: {
+              medicine: {
+                include: {
+                  batches: {
+                    orderBy: { expiryDate: "asc" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!prescription) {
+        res.status(404).json({
+          success: false,
+          message: "Prescription not found.",
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        data: prescription,
+      });
+    } catch (error) {
+      console.error("Prescription details retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve prescription details.",
+      });
+    }
+  },
+);
+
+// POST /api/pharmacy/prescriptions/:id/items/:itemId/dispense
+app.post(
+  "/api/pharmacy/prescriptions/:id/items/:itemId/dispense",
+  authenticate,
+  prescriptionPermission("dispense"),
+  async (req, res) => {
+    const prescriptionId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    const itemId = Array.isArray(req.params.itemId)
+      ? req.params.itemId[0]
+      : req.params.itemId;
+
+    const dispenseSchema = z.object({
+      quantity: z.number().int().positive().max(1000000),
+    });
+
+    const parsed = dispenseSchema.safeParse(req.body);
+
+    if (!parsed.success || !prescriptionId || !itemId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid dispensing details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const requestedQuantity = parsed.data.quantity;
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const prescription = await tx.prescription.findUnique({
+          where: { id: prescriptionId },
+          include: {
+            items: true,
+          },
+        });
+
+        if (!prescription) {
+          throw new Error("PRESCRIPTION_NOT_FOUND");
+        }
+
+        if (prescription.status === "CANCELLED") {
+          throw new Error("PRESCRIPTION_CANCELLED");
+        }
+
+        const item = prescription.items.find(
+          (prescriptionItem) => prescriptionItem.id === itemId,
+        );
+
+        if (!item) {
+          throw new Error("PRESCRIPTION_ITEM_NOT_FOUND");
+        }
+
+        const remainingQuantity =
+          item.quantity - item.dispensedQuantity;
+
+        if (remainingQuantity <= 0) {
+          throw new Error("ITEM_ALREADY_DISPENSED");
+        }
+
+        if (requestedQuantity > remainingQuantity) {
+          throw new Error("QUANTITY_EXCEEDS_REMAINING");
+        }
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        // Use First-Expiry-First-Out (FEFO).
+        const batches = await tx.medicineBatch.findMany({
+          where: {
+            medicineId: item.medicineId,
+            expiryDate: { gte: today },
+            quantityAvailable: { gt: 0 },
+          },
+          orderBy: [
+            { expiryDate: "asc" },
+            { receivedAt: "asc" },
+          ],
+        });
+
+        const availableQuantity = batches.reduce(
+          (total, batch) => total + batch.quantityAvailable,
+          0,
+        );
+
+        if (availableQuantity < requestedQuantity) {
+          throw new Error("INSUFFICIENT_STOCK");
+        }
+
+        let remainingToDispense = requestedQuantity;
+
+        for (const batch of batches) {
+          if (remainingToDispense <= 0) break;
+
+          const quantityFromBatch = Math.min(
+            remainingToDispense,
+            batch.quantityAvailable,
+          );
+
+          const updateResult = await tx.medicineBatch.updateMany({
+            where: {
+              id: batch.id,
+              quantityAvailable: {
+                gte: quantityFromBatch,
+              },
+            },
+            data: {
+              quantityAvailable: {
+                decrement: quantityFromBatch,
+              },
+            },
+          });
+
+          if (updateResult.count !== 1) {
+            throw new Error("STOCK_CHANGED_RETRY");
+          }
+
+          remainingToDispense -= quantityFromBatch;
+        }
+
+        // Protect against concurrent dispensing of the same item.
+        const itemUpdate = await tx.prescriptionItem.updateMany({
+          where: {
+            id: item.id,
+            dispensedQuantity: item.dispensedQuantity,
+          },
+          data: {
+            dispensedQuantity: {
+              increment: requestedQuantity,
+            },
+          },
+        });
+
+        if (itemUpdate.count !== 1) {
+          throw new Error("ITEM_CHANGED_RETRY");
+        }
+
+        const updatedItems = await tx.prescriptionItem.findMany({
+          where: { prescriptionId },
+        });
+
+        const allDispensed = updatedItems.every(
+          (prescriptionItem) =>
+            prescriptionItem.dispensedQuantity >= prescriptionItem.quantity,
+        );
+
+        const anyDispensed = updatedItems.some(
+          (prescriptionItem) => prescriptionItem.dispensedQuantity > 0,
+        );
+
+        const newStatus = allDispensed
+          ? "DISPENSED"
+          : anyDispensed
+            ? "PARTIALLY_DISPENSED"
+            : "ISSUED";
+
+        const updatedPrescription = await tx.prescription.update({
+          where: { id: prescriptionId },
+          data: { status: newStatus },
+          include: {
+            patient: true,
+            doctor: true,
+            items: {
+              include: {
+                medicine: true,
+              },
+            },
+          },
+        });
+
+        const auth = (req as AuthRequest).auth;
+
+        await tx.auditLog.create({
+          data: {
+            action: "PRESCRIPTION_ITEM_DISPENSED",
+            entityType: "PRESCRIPTION_ITEM",
+            entityId: item.id,
+            userId: auth?.userId,
+            ipAddress: req.ip,
+          },
+        });
+
+        return updatedPrescription;
+      });
+
+      res.json({
+        success: true,
+        message: "Medicine dispensed successfully.",
+        data: result,
+      });
+    } catch (error) {
+      const errorMessage =
+        error instanceof Error ? error.message : "";
+
+      const clientErrors: Record<string, { status: number; message: string }> = {
+        PRESCRIPTION_NOT_FOUND: {
+          status: 404,
+          message: "Prescription not found.",
+        },
+        PRESCRIPTION_CANCELLED: {
+          status: 400,
+          message: "Cannot dispense a cancelled prescription.",
+        },
+        PRESCRIPTION_ITEM_NOT_FOUND: {
+          status: 404,
+          message: "Prescription item not found.",
+        },
+        ITEM_ALREADY_DISPENSED: {
+          status: 400,
+          message: "This prescription item has already been fully dispensed.",
+        },
+        QUANTITY_EXCEEDS_REMAINING: {
+          status: 400,
+          message: "The requested quantity exceeds the remaining prescribed quantity.",
+        },
+        INSUFFICIENT_STOCK: {
+          status: 409,
+          message: "Insufficient non-expired stock available.",
+        },
+        STOCK_CHANGED_RETRY: {
+          status: 409,
+          message: "Stock changed during dispensing. Please try again.",
+        },
+        ITEM_CHANGED_RETRY: {
+          status: 409,
+          message: "Prescription item changed during dispensing. Please refresh and try again.",
+        },
+      };
+
+      const clientError = clientErrors[errorMessage];
+
+      if (clientError) {
+        res.status(clientError.status).json({
+          success: false,
+          message: clientError.message,
+        });
+        return;
+      }
+
+      console.error("Prescription dispensing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to dispense prescription.",
+      });
+    }
+  },
+);
+
+// ================= END PHARMACY PRESCRIPTION API ROUTES =================
+
+
+// ================= END PHARMACY API ROUTES =================
+
+
+
 app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({
     success: false,
