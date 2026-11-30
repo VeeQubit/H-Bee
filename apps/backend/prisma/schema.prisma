@@ -3,8 +3,9 @@ generator client {
 }
 
 datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  url       = env("postgresql://neondb_owner:npg_TJNYgp85UOif@ep-round-rain-bd9668e6-pooler.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
+  directUrl = env("postgresql://neondb_owner:npg_TJNYgp85UOif@ep-round-rain-bd9668e6.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
 }
 
 enum RoleCode {

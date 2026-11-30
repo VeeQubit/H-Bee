@@ -6895,15 +6895,8 @@ app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => 
   });
 });
 
-const server = app.listen(PORT, () => {
-  console.log(`H-Bee HMS API running at http://localhost:${PORT}`);
-});
 
-async function shutdown() {
-  server.close();
-  await prisma.$disconnect();
-  process.exit(0);
-}
 
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+
+
+export default app;
