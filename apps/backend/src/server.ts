@@ -1,7 +1,7 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import * as helmetModule from "helmet";
+import { createRequire } from "node:module";
 import { rateLimit } from "express-rate-limit";
 import bcrypt from "bcryptjs";
 import jwt, { type JwtPayload } from "jsonwebtoken";
@@ -9,6 +9,8 @@ import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
 import { PrismaClient, RoleCode, UserStatus } from "@prisma/client";
 import { z } from "zod";
 import dotenv from "dotenv";
+const require = createRequire(import.meta.url);
+const helmet = require("helmet") as typeof import("helmet").default;
 
 dotenv.config();
 
@@ -288,7 +290,7 @@ function requireAnyPermission(permissions: string[]) {
   };
 }
 
-app.use(helmetModule.default());
+app.use(helmet());
 app.use(cors({
   origin: process.env.FRONTEND_URL || "http://localhost:5173",
   credentials: true,
