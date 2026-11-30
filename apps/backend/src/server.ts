@@ -1,8 +1,8 @@
 import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
-import helmet from "helmet";
 import cookieParser from "cookie-parser";
-import rateLimit from "express-rate-limit";
+import { default as helmet } from "helmet";
+import { rateLimit } from "express-rate-limit";
 import bcrypt from "bcryptjs";
 import jwt, { type JwtPayload } from "jsonwebtoken";
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
