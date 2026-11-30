@@ -29,6 +29,7 @@ for (const key of requiredEnv) {
 
 const prisma = new PrismaClient();
 const app = express();
+app.set("trust proxy", 1);
 
 const PORT = Number(process.env.PORT) || 5000;
 const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET!;

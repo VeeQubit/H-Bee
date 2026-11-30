@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev":  "tsx watch src/local.ts",
-    "build": "tsc -p tsconfig.json",
+    "build": "prisma generate --schema prisma/schema.prisma && tsc -p tsconfig.json",
     "start": "node dist/local.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "db:generate": "prisma generate",
