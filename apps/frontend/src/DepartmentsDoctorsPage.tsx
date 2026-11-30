@@ -1,11 +1,11 @@
-﻿import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import {
   Building2, Stethoscope, Plus, Search, RefreshCw,
   Pencil, X, Users, AlertCircle
 } from "lucide-react";
 
-const api = axios.create({ baseURL: "http://localhost:5000/api" });
+const api = axios.create({ baseURL: import.meta.env.VITE_API_URL });
 
 type Department = {
   id: string;
