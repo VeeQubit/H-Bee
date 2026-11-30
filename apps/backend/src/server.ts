@@ -272,6 +272,21 @@ function requirePermission(permission: string) {
     next();
   };
 }
+function requireAnyPermission(permissions: string[]) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const auth = (req as AuthRequest).auth;
+
+    if (!auth || !permissions.some((permission) =>
+      auth.permissions.includes(permission)
+    )) {
+      return res.status(403).json({
+        message: "You do not have permission to access this resource.",
+      });
+    }
+
+    next();
+  };
+}
 
 app.use(helmet());
 app.use(cors({
@@ -718,6 +733,205 @@ app.get(
     }
   },
 );
+
+
+app.get(
+  "/api/dashboard/overview",
+  authenticate,
+  requireAnyPermission([
+    "patients.read",
+    "appointments.read",
+    "admissions.read",
+    "doctors.read",
+  ]),
+  async (req, res) => {
+    try {
+      const auth = (req as AuthRequest).auth!;
+      const permissions = auth.permissions;
+
+      const canReadPatients = permissions.includes("patients.read");
+      const canReadAppointments = permissions.includes("appointments.read");
+      const canReadAdmissions = permissions.includes("admissions.read");
+      const canReadDoctors = permissions.includes("doctors.read");
+
+      // Use the server's local calendar day.
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+
+      const tomorrow = new Date(today);
+      tomorrow.setDate(tomorrow.getDate() + 1);
+
+      const [
+        totalPatients,
+        activePatients,
+        todayAppointments,
+        appointmentsByStatus,
+        activeAdmissions,
+        totalDoctors,
+        recentPatients,
+        upcomingAppointments,
+        currentAdmissions,
+      ] = await Promise.all([
+        canReadPatients
+          ? prisma.patient.count()
+          : Promise.resolve(null),
+
+        canReadPatients
+          ? prisma.patient.count({ where: { status: "ACTIVE" } })
+          : Promise.resolve(null),
+
+        canReadAppointments
+          ? prisma.appointment.count({
+            where: {
+              scheduledAt: {
+                gte: today,
+                lt: tomorrow,
+              },
+            },
+          })
+          : Promise.resolve(null),
+
+        canReadAppointments
+          ? prisma.appointment.groupBy({
+            by: ["status"],
+            where: {
+              scheduledAt: {
+                gte: today,
+                lt: tomorrow,
+              },
+            },
+            _count: { _all: true },
+          })
+          : Promise.resolve(null),
+
+        canReadAdmissions
+          ? prisma.admission.count({
+            where: { status: "ADMITTED" },
+          })
+          : Promise.resolve(null),
+
+        canReadDoctors
+          ? prisma.doctor.count()
+          : Promise.resolve(null),
+
+        canReadPatients
+          ? prisma.patient.findMany({
+            orderBy: { registeredAt: "desc" },
+            take: 5,
+            select: {
+              id: true,
+              patientNo: true,
+              firstName: true,
+              lastName: true,
+              gender: true,
+              registeredAt: true,
+              status: true,
+            },
+          })
+          : Promise.resolve(null),
+
+        canReadAppointments
+          ? prisma.appointment.findMany({
+            where: {
+              scheduledAt: {
+                gte: today,
+              },
+              status: {
+                in: ["SCHEDULED", "CHECKED_IN", "IN_PROGRESS"],
+              },
+            },
+            orderBy: { scheduledAt: "asc" },
+            take: 5,
+            select: {
+              id: true,
+              scheduledAt: true,
+              status: true,
+              patient: {
+                select: {
+                  patientNo: true,
+                  firstName: true,
+                  lastName: true,
+                },
+              },
+              doctor: {
+                select: {
+                  employee: {
+                    select: {
+                      firstName: true,
+                      lastName: true,
+                    },
+                  },
+                },
+              },
+              department: {
+                select: {
+                  name: true,
+                },
+              },
+            },
+          })
+          : Promise.resolve(null),
+
+        canReadAdmissions
+          ? prisma.admission.findMany({
+            where: { status: "ADMITTED" },
+            orderBy: { admittedAt: "desc" },
+            take: 5,
+            select: {
+              id: true,
+              admissionNo: true,
+              bedNumber: true,
+              admittedAt: true,
+              patient: {
+                select: {
+                  patientNo: true,
+                  firstName: true,
+                  lastName: true,
+                },
+              },
+              department: {
+                select: {
+                  name: true,
+                },
+              },
+            },
+          })
+          : Promise.resolve(null),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalPatients,
+            activePatients,
+            todayAppointments,
+            activeAdmissions,
+            totalDoctors,
+          },
+          appointmentsByStatus,
+          recentPatients,
+          upcomingAppointments,
+          currentAdmissions,
+          access: {
+            patients: canReadPatients,
+            appointments: canReadAppointments,
+            admissions: canReadAdmissions,
+            doctors: canReadDoctors,
+          },
+        },
+      });
+    } catch (error) {
+      console.error("Dashboard overview failed:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve dashboard information.",
+      });
+    }
+  },
+);
+
 
 app.get(
   "/api/patients/:id",
@@ -5897,6 +6111,778 @@ app.get(
       res.status(500).json({
         success: false,
         message: "Unable to retrieve receipt.",
+      });
+    }
+  },
+);
+
+
+function getReportDateRange(req: Request) {
+  const fromValue = req.query.from;
+  const toValue = req.query.to;
+
+  const from =
+    typeof fromValue === "string" ? new Date(fromValue) : undefined;
+
+  const to =
+    typeof toValue === "string" ? new Date(toValue) : undefined;
+
+  if (
+    (from && Number.isNaN(from.getTime())) ||
+    (to && Number.isNaN(to.getTime()))
+  ) {
+    return null;
+  }
+
+  if (from) from.setHours(0, 0, 0, 0);
+  if (to) to.setHours(23, 59, 59, 999);
+
+  if (from && to && from > to) return null;
+
+  return {
+    from,
+    to,
+    createdAt: {
+      ...(from ? { gte: from } : {}),
+      ...(to ? { lte: to } : {}),
+    },
+  };
+}
+
+// ============================================
+// REPORTS: PATIENTS
+// ============================================
+
+app.get(
+  "/api/reports/patients",
+  authenticate,
+  requirePermission("reports.read"),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const where = {
+        ...(range.from || range.to
+          ? {
+            registeredAt: {
+              ...(range.from ? { gte: range.from } : {}),
+              ...(range.to ? { lte: range.to } : {}),
+            },
+          }
+          : {}),
+      };
+
+      const [
+        totalPatients,
+        activePatients,
+        inactivePatients,
+        deceasedPatients,
+        registrationsByStatus,
+        registrationsByGender,
+        recentPatients,
+      ] = await Promise.all([
+        prisma.patient.count(),
+        prisma.patient.count({ where: { status: "ACTIVE" } }),
+        prisma.patient.count({ where: { status: "INACTIVE" } }),
+        prisma.patient.count({ where: { status: "DECEASED" } }),
+        prisma.patient.groupBy({
+          by: ["status"],
+          where,
+          _count: { id: true },
+        }),
+        prisma.patient.groupBy({
+          by: ["gender"],
+          where,
+          _count: { id: true },
+        }),
+        prisma.patient.findMany({
+          where,
+          orderBy: { registeredAt: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            patientNo: true,
+            firstName: true,
+            lastName: true,
+            gender: true,
+            status: true,
+            registeredAt: true,
+          },
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalPatients,
+            activePatients,
+            inactivePatients,
+            deceasedPatients,
+          },
+          registrationsByStatus,
+          registrationsByGender,
+          recentPatients,
+        },
+      });
+    } catch (error) {
+      console.error("Patient report error:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate patient report.",
+      });
+    }
+  },
+);
+
+// ============================================
+// REPORTS: APPOINTMENTS
+// ============================================
+
+app.get(
+  "/api/reports/appointments",
+  authenticate,
+  requirePermission("reports.read"),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const where = {
+        ...(range.from || range.to
+          ? {
+            scheduledAt: {
+              ...(range.from ? { gte: range.from } : {}),
+              ...(range.to ? { lte: range.to } : {}),
+            },
+          }
+          : {}),
+      };
+
+      const [
+        totalAppointments,
+        appointmentsByStatus,
+        recentAppointments,
+      ] = await Promise.all([
+        prisma.appointment.count({ where }),
+        prisma.appointment.groupBy({
+          by: ["status"],
+          where,
+          _count: { id: true },
+        }),
+        prisma.appointment.findMany({
+          where,
+          orderBy: { scheduledAt: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            scheduledAt: true,
+            durationMinutes: true,
+            reason: true,
+            status: true,
+            patient: {
+              select: {
+                patientNo: true,
+                firstName: true,
+                lastName: true,
+              },
+            },
+          },
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalAppointments,
+          },
+          appointmentsByStatus,
+          recentAppointments,
+        },
+      });
+    } catch (error) {
+      console.error("Appointment report error:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate appointment report.",
+      });
+    }
+  },
+);
+
+// ============================================
+// REPORTS: REVENUE
+// ============================================
+
+app.get(
+  "/api/reports/revenue",
+  authenticate,
+  requireAnyPermission(["reports.read", "reports.revenue.read"]),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const paymentWhere = {
+        paidAt: range.createdAt,
+      };
+
+      const invoiceWhere = {
+        ...(range.from || range.to
+          ? {
+            issuedAt: {
+              ...(range.from ? { gte: range.from } : {}),
+              ...(range.to ? { lte: range.to } : {}),
+            },
+          }
+          : {}),
+      };
+
+      const [
+        totalRevenue,
+        paymentCount,
+        paymentsByMethod,
+        invoicesByStatus,
+        outstandingInvoices,
+        recentPayments,
+      ] = await Promise.all([
+        prisma.payment.aggregate({
+          where: paymentWhere,
+          _sum: { amount: true },
+        }),
+        prisma.payment.count({ where: paymentWhere }),
+        prisma.payment.groupBy({
+          by: ["method"],
+          where: paymentWhere,
+          _sum: { amount: true },
+          _count: { id: true },
+        }),
+        prisma.invoice.groupBy({
+          by: ["status"],
+          where: invoiceWhere,
+          _count: { id: true },
+          _sum: { total: true },
+        }),
+        prisma.invoice.findMany({
+          where: {
+            status: {
+              in: ["ISSUED", "PARTIALLY_PAID"],
+            },
+          },
+          select: {
+            id: true,
+            invoiceNo: true,
+            total: true,
+            status: true,
+            patient: {
+              select: {
+                firstName: true,
+                lastName: true,
+                patientNo: true,
+              },
+            },
+            payments: {
+              select: {
+                amount: true,
+              },
+            },
+          },
+          orderBy: { createdAt: "desc" },
+          take: 10,
+        }),
+        prisma.payment.findMany({
+          where: paymentWhere,
+          orderBy: { paidAt: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            receiptNo: true,
+            amount: true,
+            method: true,
+            paidAt: true,
+            invoice: {
+              select: {
+                invoiceNo: true,
+                patient: {
+                  select: {
+                    firstName: true,
+                    lastName: true,
+                  },
+                },
+              },
+            },
+          },
+        }),
+      ]);
+
+      const outstanding = outstandingInvoices.map((invoice) => {
+        const paid = invoice.payments.reduce(
+          (sum, payment) => sum + Number(payment.amount),
+          0,
+        );
+
+        return {
+          id: invoice.id,
+          invoiceNo: invoice.invoiceNo,
+          patient: invoice.patient,
+          total: Number(invoice.total),
+          paid,
+          outstanding: Math.max(0, Number(invoice.total) - paid),
+          status: invoice.status,
+        };
+      });
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalRevenue: Number(totalRevenue._sum.amount ?? 0),
+            paymentCount,
+            outstandingBalance: outstanding.reduce(
+              (sum, invoice) => sum + invoice.outstanding,
+              0,
+            ),
+          },
+          paymentsByMethod,
+          invoicesByStatus,
+          outstandingInvoices: outstanding,
+          recentPayments,
+        },
+      });
+    } catch (error) {
+      console.error("Revenue report error:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate revenue report.",
+      });
+    }
+  },
+);
+
+// ============================================
+// REPORTS: PHARMACY
+// ============================================
+
+app.get(
+  "/api/reports/pharmacy",
+  authenticate,
+  requirePermission("reports.read"),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const now = new Date();
+      const expiryLimit = new Date(now);
+      expiryLimit.setDate(expiryLimit.getDate() + 90);
+
+      const [medicines, prescriptionsByStatus, totalPrescriptions] =
+        await Promise.all([
+          prisma.medicine.findMany({
+            where: { isActive: true },
+            orderBy: { name: "asc" },
+            select: {
+              id: true,
+              code: true,
+              name: true,
+              genericName: true,
+              unit: true,
+              reorderLevel: true,
+              batches: {
+                select: {
+                  batchNumber: true,
+                  expiryDate: true,
+                  quantityAvailable: true,
+                  sellingPrice: true,
+                },
+              },
+            },
+          }),
+          prisma.prescription.groupBy({
+            by: ["status"],
+            where: {
+              issuedAt: range.createdAt,
+            },
+            _count: { id: true },
+          }),
+          prisma.prescription.count({
+            where: {
+              issuedAt: range.createdAt,
+            },
+          }),
+        ]);
+
+      const inventory = medicines.map((medicine) => {
+        const validBatches = medicine.batches.filter(
+          (batch) =>
+            batch.expiryDate >= now && batch.quantityAvailable > 0,
+        );
+
+        const totalStock = validBatches.reduce(
+          (sum, batch) => sum + batch.quantityAvailable,
+          0,
+        );
+
+        const expiredStock = medicine.batches
+          .filter((batch) => batch.expiryDate < now)
+          .reduce((sum, batch) => sum + batch.quantityAvailable, 0);
+
+        return {
+          id: medicine.id,
+          code: medicine.code,
+          name: medicine.name,
+          genericName: medicine.genericName,
+          unit: medicine.unit,
+          reorderLevel: medicine.reorderLevel,
+          totalStock,
+          expiredStock,
+          lowStock: totalStock <= medicine.reorderLevel,
+        };
+      });
+
+      const lowStockMedicines = inventory.filter(
+        (medicine) => medicine.lowStock,
+      );
+
+      const expiredBatches = medicines.flatMap((medicine) =>
+        medicine.batches
+          .filter(
+            (batch) =>
+              batch.expiryDate < now && batch.quantityAvailable > 0,
+          )
+          .map((batch) => ({
+            medicineName: medicine.name,
+            batchNumber: batch.batchNumber,
+            expiryDate: batch.expiryDate,
+            quantityAvailable: batch.quantityAvailable,
+          })),
+      );
+
+      const expiringBatches = medicines.flatMap((medicine) =>
+        medicine.batches
+          .filter(
+            (batch) =>
+              batch.expiryDate >= now &&
+              batch.expiryDate <= expiryLimit &&
+              batch.quantityAvailable > 0,
+          )
+          .map((batch) => ({
+            medicineName: medicine.name,
+            batchNumber: batch.batchNumber,
+            expiryDate: batch.expiryDate,
+            quantityAvailable: batch.quantityAvailable,
+          })),
+      );
+
+      const totalStock = inventory.reduce(
+        (sum, medicine) => sum + medicine.totalStock,
+        0,
+      );
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalMedicines: medicines.length,
+            totalStock,
+            lowStockCount: lowStockMedicines.length,
+            expiredBatchCount: expiredBatches.length,
+            expiringBatchCount: expiringBatches.length,
+            totalPrescriptions,
+          },
+          prescriptionsByStatus,
+          inventory,
+          lowStockMedicines,
+          expiredBatches,
+          expiringBatches,
+        },
+      });
+    } catch (error) {
+      console.error("Pharmacy report error:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate pharmacy report.",
+      });
+    }
+  },
+);
+
+// ============================================
+// REPORTS: LABORATORY
+// ============================================
+
+app.get(
+  "/api/reports/laboratory",
+  authenticate,
+  requirePermission("reports.read"),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const where = {
+        requestedAt: range.createdAt,
+      };
+
+      const [
+        totalOrders,
+        ordersByStatus,
+        totalTestItems,
+        testItemsByStatus,
+        recentOrders,
+      ] = await Promise.all([
+        prisma.labOrder.count({ where }),
+
+        prisma.labOrder.groupBy({
+          by: ["status"],
+          where,
+          _count: { id: true },
+        }),
+
+        prisma.labOrderItem.count({
+          where: {
+            labOrder: where,
+          },
+        }),
+
+        prisma.labOrderItem.groupBy({
+          by: ["status"],
+          where: {
+            labOrder: where,
+          },
+          _count: { id: true },
+        }),
+
+        prisma.labOrder.findMany({
+          where,
+          orderBy: { requestedAt: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            status: true,
+            requestedAt: true,
+            patient: {
+              select: {
+                patientNo: true,
+                firstName: true,
+                lastName: true,
+              },
+            },
+            items: {
+              select: {
+                id: true,
+                status: true,
+                resultValue: true,
+                resultUnit: true,
+              },
+            },
+          },
+        }),
+      ]);
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalOrders,
+            totalTestItems,
+          },
+          ordersByStatus,
+          testItemsByStatus,
+          recentOrders,
+        },
+      });
+    } catch (error) {
+      console.error("Laboratory report error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate laboratory report.",
+      });
+    }
+  },
+);
+
+// ============================================
+// REPORTS: STAFF
+// ============================================
+
+app.get(
+  "/api/reports/staff",
+  authenticate,
+  requirePermission("reports.read"),
+  async (req, res) => {
+    try {
+      const range = getReportDateRange(req);
+
+      if (!range) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid report date range.",
+        });
+        return;
+      }
+
+      const attendanceWhere = {
+        ...(range.from || range.to
+          ? {
+            date: {
+              ...(range.from ? { gte: range.from } : {}),
+              ...(range.to ? { lte: range.to } : {}),
+            },
+          }
+          : {}),
+      };
+
+      const leaveWhere = {
+        createdAt: range.createdAt,
+      };
+
+      const [
+        totalEmployees,
+        activeEmployees,
+        inactiveEmployees,
+        employeesOnLeave,
+        employeesByDepartment,
+        attendanceByStatus,
+        leaveRequestsByStatus,
+        recentAttendance,
+      ] = await Promise.all([
+        prisma.employee.count(),
+
+        prisma.employee.count({
+          where: { status: "ACTIVE" },
+        }),
+
+        prisma.employee.count({
+          where: { status: "INACTIVE" },
+        }),
+
+        prisma.employee.count({
+          where: { status: "ON_LEAVE" },
+        }),
+
+        prisma.employee.groupBy({
+          by: ["departmentId"],
+          _count: { id: true },
+        }),
+
+        prisma.employeeAttendance.groupBy({
+          by: ["status"],
+          where: attendanceWhere,
+          _count: { id: true },
+        }),
+
+        prisma.leaveRequest.groupBy({
+          by: ["status"],
+          where: leaveWhere,
+          _count: { id: true },
+        }),
+
+        prisma.employeeAttendance.findMany({
+          where: attendanceWhere,
+          orderBy: { date: "desc" },
+          take: 10,
+          select: {
+            id: true,
+            date: true,
+            checkIn: true,
+            checkOut: true,
+            status: true,
+            employee: {
+              select: {
+                employeeNo: true,
+                firstName: true,
+                lastName: true,
+                jobTitle: true,
+              },
+            },
+          },
+        }),
+      ]);
+
+      const departments = await prisma.department.findMany({
+        select: {
+          id: true,
+          name: true,
+        },
+      });
+
+      const departmentMap = new Map(
+        departments.map((department) => [
+          department.id,
+          department.name,
+        ]),
+      );
+
+      const departmentDistribution = employeesByDepartment.map(
+        (item) => ({
+          departmentId: item.departmentId,
+          departmentName: item.departmentId
+            ? departmentMap.get(item.departmentId) ?? "Unknown Department"
+            : "Unassigned",
+          employeeCount: item._count.id,
+        }),
+      );
+
+      res.json({
+        success: true,
+        data: {
+          summary: {
+            totalEmployees,
+            activeEmployees,
+            inactiveEmployees,
+            employeesOnLeave,
+          },
+          departmentDistribution,
+          attendanceByStatus,
+          leaveRequestsByStatus,
+          recentAttendance,
+        },
+      });
+    } catch (error) {
+      console.error("Staff report error:", error);
+
+      res.status(500).json({
+        success: false,
+        message: "Failed to generate staff report.",
       });
     }
   },

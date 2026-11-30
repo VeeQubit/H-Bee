@@ -8,6 +8,8 @@ import LaboratoryPage from "./LaboratoryPage";
 import PharmacyPage from "./PharmacyPage";
 import StaffPage from "./StaffPage";
 import BillingPage from "./BillingPage";
+import ReportsPage from "./ReportsPage";
+import DashboardPage from "./DashboardPage";
 import axios from "axios";
 import {
   Activity,
@@ -33,7 +35,7 @@ import {
   X,
 
   Building2,
-
+  BarChart3,
   Stethoscope,
   BedDouble,
 } from "lucide-react";
@@ -144,6 +146,7 @@ const navigation = [
   { label: "Pharmacy", icon: Pill, permission: "pharmacy.read" },
   { label: "Billing", icon: Wallet, permission: "billing.read" },
   { label: "Staff", icon: UserRound, permission: "staff.manage" },
+  { label: "Reports", icon: BarChart3, permission: "reports.read" },
 ];
 
 function getPermissions(user: StaffUser): string[] {
@@ -317,6 +320,7 @@ function Dashboard({
       Laboratory: ["laboratory.read", "laboratory.manage"],
       Pharmacy: ["pharmacy.read", "pharmacy.manage"],
       Billing: ["billing.read", "billing.manage", "payments.manage"],
+      Reports: ["reports.read", "reports.revenue.read"],
     };
 
     const requiredPermissions = permissionGroups[item.label];
@@ -395,47 +399,37 @@ function Dashboard({
         <div className="dashboard-content">
           <div className="welcome-row">
             <div>
-              <p className="page-kicker">HOSPITAL OPERATIONS</p>
-              <h1>{activePage === "Overview" ? "Good to have you back." : activePage}</h1>
-              <p className="welcome-subtitle">
-                {activePage === "Overview"
-                  ? "Your H-Bee workspace is ready. Choose a workspace area to get started."
-                  : `The ${activePage.toLowerCase()} workspace is ready for your authorized access.`}
-              </p>
+              {activePage !== "Overview" && (
+                <p className="page-kicker">HOSPITAL OPERATIONS</p>
+              )}
+
+              <h1>{activePage === "Overview" ? "Hospital Overview" : activePage}</h1>
+
+              {activePage !== "Overview" && (
+                <p className="welcome-subtitle">
+                  {`Manage and monitor your ${activePage.toLowerCase()} workspace.`}
+                </p>
+              )}
             </div>
-            <div className="date-chip"><CalendarDays size={17} /> {new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "short", year: "numeric" })}</div>
+
+            <div className="date-chip">
+              <CalendarDays size={17} />
+              {new Date().toLocaleDateString(undefined, {
+                weekday: "long",
+                day: "numeric",
+                month: "short",
+                year: "numeric",
+              })}
+            </div>
           </div>
 
+
           {activePage === "Overview" ? (
-            <>
-              <section className="dashboard-intro-card">
-                <div className="intro-icon"><Activity size={24} /></div>
-                <div>
-                  <span className="intro-label">H-BEE STAFF WORKSPACE</span>
-                  <h2>One connected view of hospital operations.</h2>
-                  <p>Use the navigation to access the areas available to your staff role. Patient and operational data will appear here as the modules are connected.</p>
-                </div>
-                <div className="intro-watermark"><Activity size={110} /></div>
-              </section>
+            <DashboardPage
+              token={token}
+              permissions={permissions}
+            />
 
-              <div className="section-heading">
-                <div><h2>Your workspace</h2><p>Modules available to your account</p></div>
-                <span className="access-count">{visibleNavigation.length} accessible areas</span>
-              </div>
-
-              <div className="module-grid">
-                {visibleNavigation.filter((item) => item.label !== "Overview").map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <button className="module-card" key={item.label} onClick={() => setActivePage(item.label)}>
-                      <div className="module-icon"><Icon size={21} /></div>
-                      <div className="module-card-copy"><strong>{item.label}</strong><span>Open workspace</span></div>
-                      <ArrowRight size={17} className="module-arrow" />
-                    </button>
-                  );
-                })}
-              </div>
-            </>
           ) : activePage === "Patients" ? (
             <PatientsPage token={token} permissions={permissions} />
           ) : activePage === "Departments" || activePage === "Doctors" ? (
@@ -468,6 +462,13 @@ function Dashboard({
 
           ) : activePage === "Staff" ? (
             <StaffPage token={token} />
+
+                            ) : activePage === "Reports" ? (
+                              <ReportsPage
+                                token={token}
+                                permissions={permissions}
+                              />
+
 
           ) : (
             <section className="module-placeholder">
