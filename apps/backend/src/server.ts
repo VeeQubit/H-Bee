@@ -1,4 +1,4 @@
-﻿import express, { type Request, type Response, type NextFunction } from "express";
+import express, { type Request, type Response, type NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
@@ -59,6 +59,48 @@ const loginSchema = z.object({
 const staffSchema = accountSchema.extend({
   roleCode: z.string().min(1),
 });
+
+const invoiceItemSchema = z.object({
+  description: z.string().trim().min(1).max(250),
+  category: z.enum([
+    "CONSULTATION",
+    "LABORATORY",
+    "PHARMACY",
+    "ADMISSION",
+    "OTHER",
+  ]),
+  quantity: z.number().int().min(1).max(100000),
+  unitPrice: z.string().regex(/^\d+(\.\d{1,2})?$/),
+});
+
+const createInvoiceSchema = z.object({
+  patientId: z.string().uuid(),
+  admissionId: z.string().uuid().optional().nullable(),
+  discount: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
+  tax: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
+  dueAt: z.string().datetime().optional(),
+  items: z.array(invoiceItemSchema).min(1).max(100),
+});
+
+const createPaymentSchema = z.object({
+  amount: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  method: z.enum(["CASH", "CARD", "BANK_TRANSFER", "OTHER"]),
+  reference: z.string().trim().max(150).optional(),
+});
+
+function moneyToCents(value: string): number {
+  const [whole, fraction = ""] = value.split(".");
+  return Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+}
+
+function centsToMoney(value: number): string {
+  return (value / 100).toFixed(2);
+}
+
+function createDocumentNumber(prefix: string): string {
+  const date = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  return `${prefix}-${date}-${randomBytes(4).toString("hex").toUpperCase()}`;
+}
 
 const hashToken = (token: string) =>
   createHash("sha256").update(token).digest("hex");
@@ -4471,6 +4513,1394 @@ app.post(
 // ================= END PHARMACY API ROUTES =================
 
 
+const employeeCreateSchema = z.object({
+  employeeNo: z.string().trim().min(2).max(30),
+  firstName: z.string().trim().min(1).max(80),
+  lastName: z.string().trim().min(1).max(80),
+  email: z.string().trim().email().max(150).optional().nullable(),
+  phone: z.string().trim().max(30).optional().nullable(),
+  jobTitle: z.string().trim().min(2).max(80)
+    .refine((value) => value.toLowerCase() !== "doctor", {
+      message: "Register doctors through the Doctors module.",
+    }),
+  departmentId: z.string().uuid().optional().nullable(),
+  hiredAt: z.string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), "Invalid hire date.")
+    .optional()
+    .nullable(),
+  status: z.enum(["ACTIVE", "INACTIVE", "ON_LEAVE"]).default("ACTIVE"),
+  account: z.object({
+    username: z.string().trim().min(3).max(40),
+    password: z.string().min(12).max(128),
+    roleCode: z.string().min(1),
+  }).optional(),
+});
+
+const employeeUpdateSchema = z.object({
+  firstName: z.string().trim().min(1).max(80).optional(),
+  lastName: z.string().trim().min(1).max(80).optional(),
+  email: z.string().trim().email().max(150).nullable().optional(),
+  phone: z.string().trim().max(30).nullable().optional(),
+  jobTitle: z.string().trim().min(2).max(80)
+    .refine((value) => value.toLowerCase() !== "doctor", {
+      message: "Doctor job titles must be managed through the Doctors module.",
+    }).optional(),
+  departmentId: z.string().uuid().nullable().optional(),
+  hiredAt: z.string()
+    .refine((value) => !Number.isNaN(Date.parse(value)), "Invalid hire date.")
+    .optional()
+    .nullable(),
+  status: z.enum(["ACTIVE", "INACTIVE", "ON_LEAVE"]).optional(),
+}).refine((data) => Object.keys(data).length > 0, {
+  message: "Provide at least one field to update.",
+});
+
+// List and search employees
+app.get(
+  "/api/staff",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    try {
+      const search = String(req.query.search ?? "").trim();
+
+      const employees = await prisma.employee.findMany({
+        where: search
+          ? {
+            OR: [
+              { employeeNo: { contains: search, mode: "insensitive" } },
+              { firstName: { contains: search, mode: "insensitive" } },
+              { lastName: { contains: search, mode: "insensitive" } },
+              { email: { contains: search, mode: "insensitive" } },
+              { jobTitle: { contains: search, mode: "insensitive" } },
+            ],
+          }
+          : undefined,
+        include: {
+          department: {
+            select: { id: true, name: true },
+          },
+          user: {
+            select: {
+              id: true,
+              username: true,
+              email: true,
+              status: true,
+              roles: {
+                select: {
+                  role: {
+                    select: { code: true, name: true },
+                  },
+                },
+              },
+            },
+          },
+          doctor: {
+            select: { id: true, licenseNumber: true },
+          },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+
+      res.json({
+        success: true,
+        data: employees,
+      });
+    } catch (error) {
+      console.error("Staff listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve staff members.",
+      });
+    }
+  },
+);
+
+// Register an employee, optionally creating a login account
+app.post(
+  "/api/staff",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const parsed = employeeCreateSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please check the employee details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      if (data.departmentId) {
+        const department = await prisma.department.findUnique({
+          where: { id: data.departmentId },
+          select: { id: true },
+        });
+
+        if (!department) {
+          res.status(400).json({
+            success: false,
+            message: "Selected department does not exist.",
+          });
+          return;
+        }
+      }
+
+      let passwordHash: string | undefined;
+      let roleId: string | undefined;
+
+      if (data.account) {
+        const roleCode = data.account.roleCode;
+
+        if (!Object.values(RoleCode).includes(roleCode as RoleCode)) {
+          res.status(400).json({
+            success: false,
+            message: "Invalid staff role.",
+          });
+          return;
+        }
+
+        const role = await prisma.role.findUnique({
+          where: { code: roleCode as RoleCode },
+          select: { id: true },
+        });
+
+        if (!role) {
+          res.status(400).json({
+            success: false,
+            message: "Selected staff role does not exist.",
+          });
+          return;
+        }
+
+        if (!data.email) {
+          res.status(400).json({
+            success: false,
+            message: "An employee email is required when creating a login account.",
+          });
+          return;
+        }
+
+        passwordHash = await bcrypt.hash(data.account.password, 12);
+        roleId = role.id;
+      }
+
+      const employee = await prisma.$transaction(async (tx) => {
+        let userId: string | undefined;
+
+        if (data.account && passwordHash && roleId) {
+          const user = await tx.user.create({
+            data: {
+              username: data.account.username,
+              email: data.email!,
+              passwordHash,
+              roles: {
+                create: {
+                  role: { connect: { id: roleId } },
+                },
+              },
+            },
+            select: { id: true },
+          });
+
+          userId = user.id;
+        }
+
+        return tx.employee.create({
+          data: {
+            employeeNo: data.employeeNo,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            email: data.email || null,
+            phone: data.phone || null,
+            jobTitle: data.jobTitle,
+            departmentId: data.departmentId || null,
+            hiredAt: data.hiredAt ? new Date(data.hiredAt) : null,
+            status: data.status,
+            userId: userId ?? null,
+          },
+          include: {
+            department: {
+              select: { id: true, name: true },
+            },
+            user: {
+              select: {
+                id: true,
+                username: true,
+                email: true,
+                status: true,
+              },
+            },
+          },
+        });
+      });
+
+      await managementAudit(
+        "STAFF_REGISTERED",
+        req,
+        "EMPLOYEE",
+        employee.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Employee registered successfully.",
+        data: employee,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Employee number, email or username already exists.",
+        });
+        return;
+      }
+
+      console.error("Employee registration failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to register employee.",
+      });
+    }
+  },
+);
+
+// Update employee details
+app.patch(
+  "/api/staff/:id",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const parsed = employeeUpdateSchema.safeParse(req.body);
+    const employeeId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    if (!parsed.success || !employeeId) {
+      res.status(400).json({
+        success: false,
+        message: "Provide valid employee details.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const existing = await prisma.employee.findUnique({
+        where: { id: employeeId },
+        select: { id: true, doctor: { select: { id: true } } },
+      });
+
+      if (!existing) {
+        res.status(404).json({
+          success: false,
+          message: "Employee not found.",
+        });
+        return;
+      }
+
+      if (existing.doctor) {
+        res.status(400).json({
+          success: false,
+          message: "Please update this employee through the Doctors module.",
+        });
+        return;
+      }
+
+      const data = parsed.data;
+
+      if (data.departmentId) {
+        const department = await prisma.department.findUnique({
+          where: { id: data.departmentId },
+          select: { id: true },
+        });
+
+        if (!department) {
+          res.status(400).json({
+            success: false,
+            message: "Selected department does not exist.",
+          });
+          return;
+        }
+      }
+
+      const employee = await prisma.employee.update({
+        where: { id: employeeId },
+        data: {
+          ...(data.firstName !== undefined
+            ? { firstName: data.firstName } : {}),
+          ...(data.lastName !== undefined
+            ? { lastName: data.lastName } : {}),
+          ...(data.email !== undefined
+            ? { email: data.email || null } : {}),
+          ...(data.phone !== undefined
+            ? { phone: data.phone || null } : {}),
+          ...(data.jobTitle !== undefined
+            ? { jobTitle: data.jobTitle } : {}),
+          ...(data.departmentId !== undefined
+            ? { departmentId: data.departmentId || null } : {}),
+          ...(data.hiredAt !== undefined
+            ? { hiredAt: data.hiredAt ? new Date(data.hiredAt) : null } : {}),
+          ...(data.status !== undefined
+            ? { status: data.status } : {}),
+        },
+        include: {
+          department: {
+            select: { id: true, name: true },
+          },
+          user: {
+            select: {
+              id: true,
+              username: true,
+              email: true,
+              status: true,
+            },
+          },
+        },
+      });
+
+      await managementAudit(
+        "STAFF_UPDATED",
+        req,
+        "EMPLOYEE",
+        employee.id,
+      );
+
+      res.json({
+        success: true,
+        message: "Employee updated successfully.",
+        data: employee,
+      });
+    } catch (error) {
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "P2002"
+      ) {
+        res.status(409).json({
+          success: false,
+          message: "Employee email is already in use.",
+        });
+        return;
+      }
+
+      console.error("Employee update failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to update employee.",
+      });
+    }
+  },
+);
+
+
+const attendanceSchema = z.object({
+  employeeId: z.string().uuid(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD format."),
+  checkIn: z.string().datetime().nullable().optional(),
+  checkOut: z.string().datetime().nullable().optional(),
+  status: z.enum(["PRESENT", "ABSENT", "LATE", "HALF_DAY"]),
+}).refine(
+  (data) =>
+    !data.checkIn ||
+    !data.checkOut ||
+    new Date(data.checkOut) >= new Date(data.checkIn),
+  {
+    message: "Check-out must be after check-in.",
+    path: ["checkOut"],
+  },
+);
+
+function parseAttendanceDate(date: string): Date {
+  return new Date(`${date}T00:00:00.000Z`);
+}
+
+// List attendance records, optionally filtered by date
+app.get(
+  "/api/staff/attendance",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    try {
+      const date = req.query.date ? String(req.query.date) : undefined;
+
+      if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        res.status(400).json({
+          success: false,
+          message: "Date must use YYYY-MM-DD format.",
+        });
+        return;
+      }
+
+      const attendance = await prisma.employeeAttendance.findMany({
+        where: date
+          ? { date: parseAttendanceDate(date) }
+          : undefined,
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeNo: true,
+              firstName: true,
+              lastName: true,
+              jobTitle: true,
+              department: {
+                select: { name: true },
+              },
+            },
+          },
+        },
+        orderBy: [
+          { date: "desc" },
+          { employee: { firstName: "asc" } },
+        ],
+      });
+
+      res.json({
+        success: true,
+        data: attendance,
+      });
+    } catch (error) {
+      console.error("Attendance listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve attendance records.",
+      });
+    }
+  },
+);
+
+// Record or update attendance for one employee on one date
+app.post(
+  "/api/staff/attendance",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const parsed = attendanceSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please check the attendance details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      const employee = await prisma.employee.findUnique({
+        where: { id: data.employeeId },
+        select: { id: true },
+      });
+
+      if (!employee) {
+        res.status(404).json({
+          success: false,
+          message: "Employee not found.",
+        });
+        return;
+      }
+
+      const attendanceDate = parseAttendanceDate(data.date);
+
+      const attendance = await prisma.employeeAttendance.upsert({
+        where: {
+          employeeId_date: {
+            employeeId: data.employeeId,
+            date: attendanceDate,
+          },
+        },
+        create: {
+          employeeId: data.employeeId,
+          date: attendanceDate,
+          checkIn: data.checkIn ? new Date(data.checkIn) : null,
+          checkOut: data.checkOut ? new Date(data.checkOut) : null,
+          status: data.status,
+        },
+        update: {
+          checkIn: data.checkIn ? new Date(data.checkIn) : null,
+          checkOut: data.checkOut ? new Date(data.checkOut) : null,
+          status: data.status,
+        },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeNo: true,
+              firstName: true,
+              lastName: true,
+            },
+          },
+        },
+      });
+
+      await managementAudit(
+        "STAFF_ATTENDANCE_RECORDED",
+        req,
+        "EMPLOYEE_ATTENDANCE",
+        attendance.id,
+      );
+
+      res.status(200).json({
+        success: true,
+        message: "Attendance saved successfully.",
+        data: attendance,
+      });
+    } catch (error) {
+      console.error("Attendance recording failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to save attendance.",
+      });
+    }
+  },
+);
+
+// View attendance history for one employee
+app.get(
+  "/api/staff/:id/attendance",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const employeeId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    try {
+      const employee = await prisma.employee.findUnique({
+        where: { id: employeeId },
+        select: { id: true },
+      });
+
+      if (!employee) {
+        res.status(404).json({
+          success: false,
+          message: "Employee not found.",
+        });
+        return;
+      }
+
+      const attendance = await prisma.employeeAttendance.findMany({
+        where: { employeeId },
+        orderBy: { date: "desc" },
+      });
+
+      res.json({
+        success: true,
+        data: attendance,
+      });
+    } catch (error) {
+      console.error("Employee attendance history failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve attendance history.",
+      });
+    }
+  },
+);
+
+
+const leaveRequestSchema = z.object({
+  employeeId: z.string().uuid(),
+  leaveType: z.string().trim().min(2).max(60),
+  startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  reason: z.string().trim().max(500).optional().nullable(),
+}).refine(
+  (data) => data.startDate <= data.endDate,
+  {
+    message: "Leave end date must be on or after the start date.",
+    path: ["endDate"],
+  },
+);
+
+const leaveReviewSchema = z.object({
+  status: z.enum(["APPROVED", "REJECTED"]),
+});
+
+// List leave requests
+app.get(
+  "/api/staff/leave-requests",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (_req, res) => {
+    try {
+      const requests = await prisma.leaveRequest.findMany({
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeNo: true,
+              firstName: true,
+              lastName: true,
+              jobTitle: true,
+              department: {
+                select: { name: true },
+              },
+            },
+          },
+          reviewedBy: {
+            select: {
+              id: true,
+              username: true,
+            },
+          },
+        },
+        orderBy: { createdAt: "desc" },
+      });
+
+      res.json({
+        success: true,
+        data: requests,
+      });
+    } catch (error) {
+      console.error("Leave request listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve leave requests.",
+      });
+    }
+  },
+);
+
+// Submit a leave request
+app.post(
+  "/api/staff/leave-requests",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const parsed = leaveRequestSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Please check the leave request details.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      const employee = await prisma.employee.findUnique({
+        where: { id: data.employeeId },
+        select: { id: true },
+      });
+
+      if (!employee) {
+        res.status(404).json({
+          success: false,
+          message: "Employee not found.",
+        });
+        return;
+      }
+
+      const request = await prisma.leaveRequest.create({
+        data: {
+          employeeId: data.employeeId,
+          leaveType: data.leaveType,
+          startDate: parseAttendanceDate(data.startDate),
+          endDate: parseAttendanceDate(data.endDate),
+          reason: data.reason || null,
+        },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              employeeNo: true,
+              firstName: true,
+              lastName: true,
+            },
+          },
+        },
+      });
+
+      await managementAudit(
+        "STAFF_LEAVE_REQUESTED",
+        req,
+        "LEAVE_REQUEST",
+        request.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Leave request submitted successfully.",
+        data: request,
+      });
+    } catch (error) {
+      console.error("Leave request creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to submit leave request.",
+      });
+    }
+  },
+);
+
+// Approve or reject a pending leave request
+app.patch(
+  "/api/staff/leave-requests/:id/review",
+  authenticate,
+  requirePermission("staff.manage"),
+  async (req, res) => {
+    const parsed = leaveReviewSchema.safeParse(req.body);
+    const requestId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    if (!parsed.success || !requestId) {
+      res.status(400).json({
+        success: false,
+        message: "Provide a valid leave review decision.",
+        errors: parsed.success ? undefined : parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const result = await prisma.$transaction(async (tx) => {
+        const existing = await tx.leaveRequest.findUnique({
+          where: { id: requestId },
+          select: { id: true, status: true },
+        });
+
+        if (!existing) {
+          return { type: "NOT_FOUND" as const };
+        }
+
+        if (existing.status !== "PENDING") {
+          return { type: "ALREADY_REVIEWED" as const };
+        }
+
+        const updated = await tx.leaveRequest.update({
+          where: {
+            id: requestId,
+            status: "PENDING",
+          },
+          data: {
+            status: parsed.data.status,
+            reviewedById: (req as AuthRequest).auth!.userId,
+          },
+          include: {
+            employee: {
+              select: {
+                id: true,
+                employeeNo: true,
+                firstName: true,
+                lastName: true,
+              },
+            },
+            reviewedBy: {
+              select: {
+                id: true,
+                username: true,
+              },
+            },
+          },
+        });
+
+        return { type: "UPDATED" as const, data: updated };
+      });
+
+      if (result.type === "NOT_FOUND") {
+        res.status(404).json({
+          success: false,
+          message: "Leave request not found.",
+        });
+        return;
+      }
+
+      if (result.type === "ALREADY_REVIEWED") {
+        res.status(409).json({
+          success: false,
+          message: "This leave request has already been reviewed.",
+        });
+        return;
+      }
+
+      await managementAudit(
+        `STAFF_LEAVE_${parsed.data.status}`,
+        req,
+        "LEAVE_REQUEST",
+        result.data.id,
+      );
+
+      res.json({
+        success: true,
+        message: `Leave request ${parsed.data.status.toLowerCase()} successfully.`,
+        data: result.data,
+      });
+    } catch (error) {
+      console.error("Leave request review failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to review leave request.",
+      });
+    }
+  },
+);
+
+// Allow users with either billing management or payment management access.
+function requireBillingAccess(req: Request, res: Response, next: NextFunction) {
+  const auth = (req as AuthRequest).auth;
+
+  if (
+    !auth?.permissions.includes("billing.manage") &&
+    !auth?.permissions.includes("payments.manage")
+  ) {
+    res.status(403).json({
+      success: false,
+      message: "You do not have permission to perform this action.",
+    });
+    return;
+  }
+
+  next();
+}
+
+// List invoices
+app.get(
+  "/api/billing/invoices",
+  authenticate,
+  requireBillingAccess,
+  async (req, res) => {
+    try {
+      const search =
+        typeof req.query.search === "string" ? req.query.search.trim() : "";
+
+      const invoices = await prisma.invoice.findMany({
+        where: {
+          ...(search
+            ? {
+              OR: [
+                { invoiceNo: { contains: search, mode: "insensitive" as const } },
+                {
+                  patient: {
+                    OR: [
+                      { firstName: { contains: search, mode: "insensitive" as const } },
+                      { lastName: { contains: search, mode: "insensitive" as const } },
+                    ],
+                  },
+                },
+              ],
+            }
+            : {}),
+        },
+        include: {
+          patient: {
+            select: {
+              id: true,
+              patientNo: true,
+              firstName: true,
+              lastName: true,
+            },
+          },
+          items: true,
+          payments: true,
+        },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      });
+
+      res.json({ success: true, data: invoices });
+    } catch (error) {
+      console.error("Invoice listing failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve invoices.",
+      });
+    }
+  },
+);
+
+// Invoice details
+app.get(
+  "/api/billing/invoices/:id",
+  authenticate,
+  requireBillingAccess,
+  async (req, res) => {
+    try {
+
+
+      const invoiceId = Array.isArray(req.params.id)
+        ? req.params.id[0]
+        : req.params.id;
+
+      const invoice = await prisma.invoice.findUnique({
+        where: { id: invoiceId },
+        include: {
+          patient: true,
+          admission: true,
+          items: true,
+          payments: {
+            include: {
+              receivedBy: {
+                select: { id: true, username: true },
+              },
+            },
+            orderBy: { paidAt: "desc" },
+          },
+        },
+      });
+
+      if (!invoice) {
+        res.status(404).json({
+          success: false,
+          message: "Invoice not found.",
+        });
+        return;
+      }
+
+      res.json({ success: true, data: invoice });
+    } catch (error) {
+      console.error("Invoice retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve invoice.",
+      });
+    }
+  },
+);
+
+// Create a draft invoice
+app.post(
+  "/api/billing/invoices",
+  authenticate,
+  requirePermission("billing.manage"),
+  async (req, res) => {
+    const parsed = createInvoiceSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid invoice information.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    try {
+      const data = parsed.data;
+
+      const patient = await prisma.patient.findUnique({
+        where: { id: data.patientId },
+        select: { id: true },
+      });
+
+      if (!patient) {
+        res.status(404).json({
+          success: false,
+          message: "Patient not found.",
+        });
+        return;
+      }
+
+      if (data.admissionId) {
+        const admission = await prisma.admission.findFirst({
+          where: {
+            id: data.admissionId,
+            patientId: data.patientId,
+          },
+          select: { id: true },
+        });
+
+        if (!admission) {
+          res.status(400).json({
+            success: false,
+            message: "The admission does not belong to this patient.",
+          });
+          return;
+        }
+      }
+
+      const subtotalCents = data.items.reduce(
+        (total, item) =>
+          total + moneyToCents(item.unitPrice) * item.quantity,
+        0,
+      );
+      const discountCents = moneyToCents(data.discount);
+      const taxCents = moneyToCents(data.tax);
+
+      if (
+        discountCents > subtotalCents ||
+        subtotalCents - discountCents + taxCents <= 0
+      ) {
+        res.status(400).json({
+          success: false,
+          message: "Invalid discount, tax, or invoice total.",
+        });
+        return;
+      }
+
+      const totalCents = subtotalCents - discountCents + taxCents;
+
+      const invoice = await prisma.invoice.create({
+        data: {
+          invoiceNo: createDocumentNumber("INV"),
+          patientId: data.patientId,
+          admissionId: data.admissionId || null,
+          subtotal: centsToMoney(subtotalCents),
+          discount: centsToMoney(discountCents),
+          tax: centsToMoney(taxCents),
+          total: centsToMoney(totalCents),
+          dueAt: data.dueAt ? new Date(data.dueAt) : null,
+          status: "DRAFT",
+          items: {
+            create: data.items.map((item) => {
+              const amountCents =
+                moneyToCents(item.unitPrice) * item.quantity;
+
+              return {
+                description: item.description,
+                category: item.category,
+                quantity: item.quantity,
+                unitPrice: item.unitPrice,
+                amount: centsToMoney(amountCents),
+              };
+            }),
+          },
+        },
+        include: {
+          patient: true,
+          items: true,
+        },
+      });
+
+      await managementAudit(
+        "INVOICE_CREATED",
+        req,
+        "INVOICE",
+        invoice.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Draft invoice created successfully.",
+        data: invoice,
+      });
+    } catch (error) {
+      console.error("Invoice creation failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to create invoice.",
+      });
+    }
+  },
+);
+
+// Issue a draft invoice
+app.patch(
+  "/api/billing/invoices/:id/issue",
+  authenticate,
+  requirePermission("billing.manage"),
+  async (req, res) => {
+    try {
+
+      const invoiceId = Array.isArray(req.params.id)
+        ? req.params.id[0]
+        : req.params.id;
+
+      const result = await prisma.invoice.updateMany({
+        where: {
+          id: invoiceId,
+          status: "DRAFT",
+        },
+        data: {
+          status: "ISSUED",
+          issuedAt: new Date(),
+        },
+      });
+
+      if (result.count === 0) {
+        const existing = await prisma.invoice.findUnique({
+          where: { id: invoiceId },
+          select: { id: true },
+        });
+
+        res.status(existing ? 409 : 404).json({
+          success: false,
+          message: existing
+            ? "Only draft invoices can be issued."
+            : "Invoice not found.",
+        });
+        return;
+      }
+
+      const invoice = await prisma.invoice.findUnique({
+        where: { id: invoiceId },
+        include: { patient: true, items: true },
+      });
+
+      await managementAudit(
+        "INVOICE_ISSUED",
+        req,
+        "INVOICE",
+        invoiceId,
+      );
+
+      res.json({
+        success: true,
+        message: "Invoice issued successfully.",
+        data: invoice,
+      });
+    } catch (error) {
+      console.error("Invoice issue failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to issue invoice.",
+      });
+    }
+  },
+);
+
+// Record a full or partial payment
+app.post(
+  "/api/billing/invoices/:id/payments",
+  authenticate,
+  requireBillingAccess,
+  async (req, res) => {
+    const parsed = createPaymentSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid payment information.",
+        errors: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const invoiceId = Array.isArray(req.params.id)
+      ? req.params.id[0]
+      : req.params.id;
+
+    const paymentCents = moneyToCents(parsed.data.amount);
+
+
+
+    if (paymentCents <= 0) {
+      res.status(400).json({
+        success: false,
+        message: "Payment amount must be greater than zero.",
+      });
+      return;
+    }
+
+    try {
+
+      const result = await prisma.$transaction(
+        async (tx) => {
+          const invoice = await tx.invoice.findUnique({
+            where: { id: invoiceId },
+            include: { payments: true },
+          });
+
+          if (!invoice) {
+            return { type: "NOT_FOUND" as const };
+          }
+
+          if (!["ISSUED", "PARTIALLY_PAID"].includes(invoice.status)) {
+            return { type: "INVALID_STATUS" as const };
+          }
+
+          const paidCents = invoice.payments.reduce(
+            (total, payment) =>
+              total + moneyToCents(payment.amount.toFixed(2)),
+            0,
+          );
+
+          const outstandingCents =
+            moneyToCents(invoice.total.toFixed(2)) - paidCents;
+
+          if (paymentCents > outstandingCents) {
+            return {
+              type: "EXCEEDS_BALANCE" as const,
+              outstandingCents,
+            };
+          }
+
+          const payment = await tx.payment.create({
+            data: {
+              invoiceId,
+              receivedById: (req as AuthRequest).auth!.userId,
+              receiptNo: createDocumentNumber("RCT"),
+              amount: centsToMoney(paymentCents),
+              method: parsed.data.method,
+              reference: parsed.data.reference || null,
+            },
+          });
+
+          const newPaidCents = paidCents + paymentCents;
+          const newStatus =
+            newPaidCents >= moneyToCents(invoice.total.toFixed(2))
+              ? "PAID"
+              : "PARTIALLY_PAID";
+
+          await tx.invoice.update({
+            where: { id: invoiceId },
+            data: { status: newStatus },
+          });
+
+          return {
+            type: "SUCCESS" as const,
+            payment,
+            newStatus,
+            outstandingCents: outstandingCents - paymentCents,
+          };
+        },
+        { isolationLevel: "Serializable" },
+      );
+
+      if (result.type === "NOT_FOUND") {
+        res.status(404).json({
+          success: false,
+          message: "Invoice not found.",
+        });
+        return;
+      }
+
+      if (result.type === "INVALID_STATUS") {
+        res.status(409).json({
+          success: false,
+          message: "Payments can only be recorded against issued invoices.",
+        });
+        return;
+      }
+
+      if (result.type === "EXCEEDS_BALANCE") {
+        res.status(400).json({
+          success: false,
+          message: "Payment exceeds the outstanding balance.",
+          outstandingBalance: centsToMoney(result.outstandingCents),
+        });
+        return;
+      }
+
+      await managementAudit(
+        "INVOICE_PAYMENT_RECORDED",
+        req,
+        "PAYMENT",
+        result.payment.id,
+      );
+
+      res.status(201).json({
+        success: true,
+        message: "Payment recorded successfully.",
+        data: {
+          payment: result.payment,
+          invoiceStatus: result.newStatus,
+          outstandingBalance: centsToMoney(result.outstandingCents),
+        },
+      });
+    } catch (error) {
+      console.error("Payment recording failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to record payment.",
+      });
+    }
+  },
+);
+
+// Payment history
+app.get(
+  "/api/billing/payments",
+  authenticate,
+  requireBillingAccess,
+  async (_req, res) => {
+    try {
+      const payments = await prisma.payment.findMany({
+        include: {
+          invoice: {
+            select: {
+              id: true,
+              invoiceNo: true,
+              patient: {
+                select: {
+                  id: true,
+                  patientNo: true,
+                  firstName: true,
+                  lastName: true,
+                },
+              },
+            },
+          },
+          receivedBy: {
+            select: { id: true, username: true },
+          },
+        },
+        orderBy: { paidAt: "desc" },
+        take: 100,
+      });
+
+      res.json({ success: true, data: payments });
+    } catch (error) {
+      console.error("Payment history retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve payment history.",
+      });
+    }
+  },
+);
+
+// Receipt details
+app.get(
+  "/api/billing/payments/:id/receipt",
+  authenticate,
+  requireBillingAccess,
+  async (req, res) => {
+    try {
+      const paymentId = Array.isArray(req.params.id)
+        ? req.params.id[0]
+        : req.params.id;
+      const payment = await prisma.payment.findUnique({
+        where: { id: paymentId },
+        include: {
+          invoice: {
+            include: {
+              patient: true,
+              items: true,
+            },
+          },
+          receivedBy: {
+            select: { id: true, username: true },
+          },
+        },
+      });
+
+      if (!payment) {
+        res.status(404).json({
+          success: false,
+          message: "Receipt not found.",
+        });
+        return;
+      }
+
+      res.json({ success: true, data: payment });
+    } catch (error) {
+      console.error("Receipt retrieval failed:", error);
+      res.status(500).json({
+        success: false,
+        message: "Unable to retrieve receipt.",
+      });
+    }
+  },
+);
 
 app.use((_error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({

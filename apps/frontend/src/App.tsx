@@ -6,6 +6,8 @@ import AppointmentsPage from "./AppointmentsPage";
 import AdmissionsPage from "./AdmissionsPage";
 import LaboratoryPage from "./LaboratoryPage";
 import PharmacyPage from "./PharmacyPage";
+import StaffPage from "./StaffPage";
+import BillingPage from "./BillingPage";
 import axios from "axios";
 import {
   Activity,
@@ -299,21 +301,32 @@ function Dashboard({
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const permissions = useMemo(() => getPermissions(user), [user]);
 
-  const visibleNavigation = navigation.filter((item) =>
-    item.label === "Admissions"
-      ? ["admissions.read", "admissions.manage", "admissions.create", "admissions.update"]
-        .some((permission) => permissions.includes(permission))
-      : item.label === "Appointments"
-        ? ["appointments.read", "appointments.manage", "appointments.update"]
-          .some((permission) => permissions.includes(permission))
-        : item.label === "Laboratory"
-          ? ["laboratory.read", "laboratory.manage"]
-            .some((permission) => permissions.includes(permission))
-          : item.label === "Pharmacy"
-            ? ["pharmacy.read", "pharmacy.manage"]
-              .some((permission) => permissions.includes(permission))
-            : permissions.includes(item.permission),
-  );
+  const visibleNavigation = navigation.filter((item) => {
+    const permissionGroups: Record<string, string[]> = {
+      Admissions: [
+        "admissions.read",
+        "admissions.manage",
+        "admissions.create",
+        "admissions.update",
+      ],
+      Appointments: [
+        "appointments.read",
+        "appointments.manage",
+        "appointments.update",
+      ],
+      Laboratory: ["laboratory.read", "laboratory.manage"],
+      Pharmacy: ["pharmacy.read", "pharmacy.manage"],
+      Billing: ["billing.read", "billing.manage", "payments.manage"],
+    };
+
+    const requiredPermissions = permissionGroups[item.label];
+
+    return requiredPermissions
+      ? requiredPermissions.some((permission) =>
+        permissions.includes(permission),
+      )
+      : permissions.includes(item.permission);
+  });
   const displayName = user.name || user.username || "Staff member";
   const roleNames = getRoleNames(user);
 
@@ -450,6 +463,12 @@ function Dashboard({
               permissions={permissions}
               roles={user.roles ?? []}
             />
+          ) : activePage === "Billing" ? (
+            <BillingPage token={token} />
+
+          ) : activePage === "Staff" ? (
+            <StaffPage token={token} />
+
           ) : (
             <section className="module-placeholder">
               <div className="module-placeholder-icon">
